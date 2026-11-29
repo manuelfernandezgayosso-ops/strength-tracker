@@ -12,6 +12,9 @@ It runs in the iPhone's browser and can be added to the home screen like a norma
 - See a chart of everyone's weight over time on each machine, plus a plain-language "are you improving" summary.
   Improvement compares estimated strength (weight and reps combined, Epley formula), so more reps at the same weight counts.
 - A Group page shows each person's progress.
+- A Stats page with two tabs:
+  - **My progress**: strength trend (100 = where you started), weekly streak, gym days and pounds lifted per week, change per machine, personal records.
+  - **Group**: everyone's strength trend on one chart, leaderboards (strength gain, gym days, streak), and group totals per week.
 
 ## How it's built
 

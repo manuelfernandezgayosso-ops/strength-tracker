@@ -42,6 +42,7 @@
   const strength = (e) => Number(e.weight_lbs) * (1 + e.reps / 30);
   const pct = (a, b) => (a > 0 ? ((b - a) / a) * 100 : 0);
   const fmtPct = (p) => `${p > 0 ? "+" : ""}${Math.round(p)}%`;
+  const fmtPct1 = (p) => `${p > 0 ? "+" : ""}${Math.abs(p) < 10 ? p.toFixed(1) : Math.round(p)}%`;
 
   function toast(msg) {
     const t = document.getElementById("toast");
@@ -127,13 +128,13 @@
     const [path, query] = hash.split("?");
     const params = new URLSearchParams(query || "");
     const parts = path.split("/").filter(Boolean);
-    const nav = parts[0] === "people" || parts[0] === "p" ? "people" : parts[0] === "me" ? "me" : "home";
+    const nav = parts[0] === "people" || parts[0] === "p" ? "people" : parts[0] === "me" ? "me" : parts[0] === "stats" ? "stats" : "home";
     document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === nav));
 
     const views = {
       "": viewHome, scan: viewScan, find: () => viewFind(params.get("num")),
       new: () => viewNewMachine(params.get("qr"), params.get("num")),
-      m: () => viewMachine(parts[1]), people: viewPeople, p: () => viewPerson(parts[1]), me: viewMe,
+      m: () => viewMachine(parts[1]), people: viewPeople, stats: () => viewStats(parts[1]), p: () => viewPerson(parts[1]), me: viewMe,
     };
     const v = views[parts[0] || ""] || viewHome;
     Promise.resolve(v()).catch((e) => { fail(e, "view"); app.innerHTML = `<div class="card"><p>Couldn't load this page.</p><a class="btn secondary" href="#/">Back home</a></div>`; });
@@ -553,6 +554,231 @@
   function niceStep(raw) {
     const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-6))));
     const n = raw / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+  }
+
+  // ---------- stats (trends and charts) ----------
+  const DAY = 86400000;
+  const weekStart = (s) => { const d = parseDay(s); const dow = (d.getDay() + 6) % 7; d.setDate(d.getDate() - dow); return d.getTime(); }; // Monday
+  const ymd = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  const fmtBig = (n) => (n >= 10000 ? `${Math.round(n / 1000).toLocaleString("en-CA")}k` : Math.round(n).toLocaleString("en-CA"));
+  const volume = (e) => Number(e.weight_lbs) * e.sets * e.reps;
+
+  // Strength index per week: average, across the person's machines, of (latest strength ÷ first strength) × 100.
+  // 100 = where they started; 110 = 10% stronger.
+  function strengthIndex(sess, userId) {
+    const mine = sess.filter((e) => e.user_id === userId);
+    if (!mine.length) return [];
+    const base = new Map(), cur = new Map();
+    const first = weekStart(mine[0].performed_on), last = weekStart(todayStr());
+    const pts = []; let i = 0;
+    for (let w = first; w <= last; w += 7 * DAY) {
+      while (i < mine.length && weekStart(mine[i].performed_on) <= w) {
+        const e = mine[i++];
+        if (!base.has(e.machine_id)) base.set(e.machine_id, strength(e));
+        cur.set(e.machine_id, strength(e));
+      }
+      const vals = [...cur.keys()].filter((k) => base.get(k) > 0).map((k) => (cur.get(k) / base.get(k)) * 100);
+      if (vals.length) pts.push({ x: w, y: vals.reduce((a, b) => a + b, 0) / vals.length });
+    }
+    return pts;
+  }
+
+  function weeklyTotals(raw, weeks, fn) {
+    const end = weekStart(todayStr()); const start = end - (weeks - 1) * 7 * DAY;
+    const out = []; for (let w = start; w <= end; w += 7 * DAY) out.push({ x: w, y: 0, set: new Set() });
+    for (const e of raw) { const w = weekStart(e.performed_on); if (w < start) continue; const b = out[Math.round((w - start) / (7 * DAY))]; if (b) fn(b, e); }
+    return out;
+  }
+
+  function weekStreak(days) { // consecutive weeks (ending this or last week) with at least one visit
+    const weeks = new Set([...days].map(weekStart));
+    let w = weekStart(todayStr()); if (!weeks.has(w)) w -= 7 * DAY;
+    let n = 0; while (weeks.has(w)) { n++; w -= 7 * DAY; }
+    return n;
+  }
+
+  function records(raw, userId) { // each time a new best was set on a machine
+    const best = new Map(), out = [];
+    for (const e of raw.filter((x) => x.user_id === userId)) {
+      const s = strength(e), b = best.get(e.machine_id);
+      if (b == null || s > b) { if (b != null) out.push({ e, gain: pct(b, s) }); best.set(e.machine_id, s); }
+    }
+    return out.reverse();
+  }
+
+  // Generic line chart: series = [{ id, name, color, pts:[{x,y}] }]
+  function lineChart(host, series, opts = {}) {
+    series = series.filter((s) => s.pts.length);
+    if (!series.length) { host.innerHTML = `<p class="muted">${opts.empty || "Not enough data yet."}</p>`; return; }
+    const W = Math.max(280, Math.round(host.clientWidth || 600)), H = opts.height || 220, L = 40, R = 12, T = 16, B = 28;
+    const xs = series.flatMap((s) => s.pts.map((p) => p.x)), ys = series.flatMap((s) => s.pts.map((p) => p.y));
+    let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x0 === x1) { x0 -= 7 * DAY; x1 += 7 * DAY; }
+    let y0 = Math.min(...ys, opts.baseline ?? Infinity), y1 = Math.max(...ys, opts.baseline ?? -Infinity);
+    const pad = Math.max(opts.minPad || 2, (y1 - y0) * 0.15); y0 -= pad; y1 += pad;
+    const step = niceStep((y1 - y0) / 4); y0 = Math.floor(y0 / step) * step; y1 = Math.ceil(y1 / step) * step;
+    const X = (t) => L + ((t - x0) / (x1 - x0)) * (W - L - R), Y = (v) => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+    let g = "";
+    for (let v = y0; v <= y1 + 1e-9; v += step) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text class="axis" x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${(opts.yTick || Math.round)(v)}</text>`;
+    if (opts.baseline != null) g += `<line class="base" x1="${L}" x2="${W - R}" y1="${Y(opts.baseline)}" y2="${Y(opts.baseline)}"/>`;
+    for (let i = 0; i <= 3; i++) { const t = x0 + ((x1 - x0) * i) / 3; g += `<text class="axis" x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 3 ? "end" : "middle"}">${fmtDay(ymd(t))}</text>`; }
+    let marks = ""; const labels = [];
+    for (const s of series) {
+      if (s.pts.length > 1) marks += `<polyline class="series" style="stroke:${s.color}" points="${s.pts.map((p) => `${X(p.x).toFixed(1)},${Y(p.y).toFixed(1)}`).join(" ")}"/>`;
+      const lp = s.pts[s.pts.length - 1];
+      marks += `<circle class="dot" cx="${X(lp.x)}" cy="${Y(lp.y)}" r="4.5" style="fill:${s.color}"/>`;
+      if (series.length > 1 && series.length <= 4) labels.push({ x: X(lp.x) - 9, y: Y(lp.y) + 4, name: s.name });
+    }
+    // Stack end labels to the left of the last points, nudged apart so they never overlap.
+    labels.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 14) labels[i].y = labels[i - 1].y + 14;
+    for (const l of labels) marks += `<text class="dlabel halo" x="${l.x}" y="${l.y}" text-anchor="end">${esc(l.name)}</text>`;
+    host.innerHTML = `${series.length > 1 ? `<div class="legend">${series.map((s) => `<span><span class="swatch" style="background:${s.color}"></span>${esc(s.name)}</span>`).join("")}</div>` : ""}
+      <div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Chart")}">${g}${marks}
+      <line class="cross" x1="0" x2="0" y1="${T}" y2="${H - B}" style="display:none"/><rect x="0" y="0" width="${W}" height="${H}" fill="transparent"/></svg><div class="tip"></div></div>`;
+    const svg = host.querySelector("svg"), cross = host.querySelector(".cross"), tip = host.querySelector(".tip");
+    const allX = [...new Set(xs)].sort((a, b) => a - b);
+    const move = (ev) => {
+      const r = svg.getBoundingClientRect(); const px = ((ev.clientX - r.left) / r.width) * W;
+      let bx = allX[0]; for (const x of allX) if (Math.abs(X(x) - px) < Math.abs(X(bx) - px)) bx = x;
+      cross.setAttribute("x1", X(bx)); cross.setAttribute("x2", X(bx)); cross.style.display = "";
+      const rows = series.map((s) => { const p = s.pts.find((q) => q.x === bx); return p ? `<div><span class="swatch" style="background:${s.color}"></span>${esc(s.name)}: ${(opts.yFmt || String)(p.y)}</div>` : ""; }).join("");
+      tip.innerHTML = `<b>${opts.weekly ? "Week of " : ""}${fmtDay(ymd(bx), true)}</b>${rows || '<div class="muted">No data</div>'}`;
+      tip.style.display = "block";
+      const left = (X(bx) / W) * r.width, tw = tip.offsetWidth;
+      tip.style.left = `${Math.min(Math.max(0, left + 12 + tw > r.width ? left - tw - 12 : left + 12), r.width - tw)}px`; tip.style.top = "8px";
+    };
+    svg.addEventListener("pointermove", move); svg.addEventListener("pointerdown", move);
+    svg.addEventListener("pointerleave", (ev) => { if (ev.pointerType === "mouse") { tip.style.display = "none"; cross.style.display = "none"; } });
+  }
+
+  // Generic bar chart: bars = [{ x(label time), y, color?, tip }]
+  function barChart(host, bars, opts = {}) {
+    if (!bars.some((b) => b.y > 0)) { host.innerHTML = `<p class="muted">${opts.empty || "Nothing logged in this period yet."}</p>`; return; }
+    const W = Math.max(280, Math.round(host.clientWidth || 600)), H = opts.height || 180, L = 40, R = 8, T = 14, B = 26;
+    const max = Math.max(...bars.map((b) => b.y)); const step = opts.int ? Math.max(1, Math.ceil(niceStep(max / 3))) : niceStep(max / 3); const top = Math.ceil(max / step) * step || 1;
+    const Y = (v) => T + (1 - v / top) * (H - T - B); const slot = (W - L - R) / bars.length; const bw = Math.max(4, Math.min(28, slot - 4));
+    let g = "";
+    for (let v = 0; v <= top + 1e-9; v += step) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text class="axis" x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${(opts.yTick || fmtBig)(v)}</text>`;
+    const every = Math.ceil(bars.length / 4);
+    let marks = "";
+    bars.forEach((b, i) => {
+      const cx = L + slot * i + slot / 2, h = Math.max(0, Y(0) - Y(b.y));
+      if (b.y > 0) { const r = Math.min(4, bw / 2, h); const x = cx - bw / 2, y = Y(b.y), y0 = Y(0);
+        marks += `<path d="M${x},${y0} V${y + r} Q${x},${y} ${x + r},${y} H${x + bw - r} Q${x + bw},${y} ${x + bw},${y + r} V${y0} Z" style="fill:${b.color || "var(--s1)"}"/>`; }
+      if ((bars.length - 1 - i) % every === 0) marks += `<text class="axis" x="${cx}" y="${H - 8}" text-anchor="middle">${fmtDay(ymd(b.x))}</text>`;
+      marks += `<rect data-i="${i}" x="${L + slot * i}" y="0" width="${slot}" height="${H}" fill="transparent"/>`;
+    });
+    host.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${g}${marks}</svg><div class="tip"></div></div>`;
+    const svg = host.querySelector("svg"), tip = host.querySelector(".tip");
+    const show = (ev) => {
+      const t = ev.target.closest("[data-i]"); if (!t) return; const b = bars[+t.dataset.i];
+      tip.innerHTML = `<b>Week of ${fmtDay(ymd(b.x), true)}</b>${b.tip}`; tip.style.display = "block";
+      const r = svg.getBoundingClientRect(); const left = ((L + slot * +t.dataset.i + slot / 2) / W) * r.width; const tw = tip.offsetWidth;
+      tip.style.left = `${Math.min(Math.max(0, left - tw / 2), r.width - tw)}px`; tip.style.top = "4px";
+    };
+    svg.addEventListener("pointermove", show); svg.addEventListener("pointerdown", show);
+    svg.addEventListener("pointerleave", (ev) => { if (ev.pointerType === "mouse") tip.style.display = "none"; });
+  }
+
+  async function viewStats(tabName) {
+    const tabs = [["me", "My progress"], ["group", "Group"]];
+    const cur = tabName === "group" ? "group" : "me";
+    app.innerHTML = `<h1>Stats</h1>
+      <div class="tabs">${tabs.map(([k, l]) => `<button data-tab="${k}" class="${k === cur ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div id="body"><p class="muted center pad">Loading…</p></div>`;
+    app.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => go(`#/stats/${b.dataset.tab}`));
+    const raw = await fetchEntries();
+    const sess = sessions(raw);
+    if (cur === "me") statsMe($("#body"), raw, sess); else statsGroup($("#body"), raw, sess);
+  }
+
+  function statsMe(body, raw, sess) {
+    const me = state.user.id;
+    const myRaw = raw.filter((e) => e.user_id === me);
+    if (!myRaw.length) { body.innerHTML = `<div class="card"><p>Log your first workout and your charts will appear here.</p></div>`; return; }
+    const idx = strengthIndex(sess, me);
+    const nowIdx = idx.length ? idx[idx.length - 1].y : 100;
+    const monthAgo = idx.filter((p) => p.x <= Date.now() - 28 * DAY).pop();
+    const days = new Set(myRaw.map((e) => e.performed_on));
+    const streak = weekStreak(days);
+    const visits = weeklyTotals(myRaw, 12, (b, e) => { b.set.add(e.performed_on); b.y = b.set.size; });
+    const vol = weeklyTotals(myRaw, 12, (b, e) => { b.y += volume(e); });
+    const thisMonth = myRaw.filter((e) => daysAgo(e.performed_on) < 30).reduce((a, e) => a + volume(e), 0);
+    const prs = records(myRaw, me);
+    const s = summarize(sess, me);
+    const machinesSorted = s.rows.filter((r) => r.p.change != null).sort((a, b) => b.p.change - a.p.change);
+
+    body.innerHTML = `
+      <div class="stats">
+        <div class="stat"><div class="v ${nowIdx > 100.5 ? "up" : nowIdx < 99.5 ? "down" : ""}">${fmtPct(nowIdx - 100)}</div><div class="k">Stronger than when you started</div></div>
+        <div class="stat"><div class="v">${streak} wk${streak === 1 ? "" : "s"}</div><div class="k">Streak (weeks in a row)</div></div>
+        <div class="stat"><div class="v">${s.last30}</div><div class="k">Gym days, last 30</div></div>
+        <div class="stat"><div class="v">${fmtBig(thisMonth)} lb</div><div class="k">Lifted in the last 30 days</div></div>
+      </div>
+      <div class="card"><h2 style="margin-top:0">Strength trend</h2>
+        <p class="small muted">100 is where you started. Above 100 means stronger.${monthAgo ? ` Last 4 weeks: <b class="${nowIdx - monthAgo.y > 0.5 ? "up" : nowIdx - monthAgo.y < -0.5 ? "down" : ""}">${fmtPct(nowIdx - monthAgo.y)}</b>.` : ""}</p>
+        <div id="c-idx"></div></div>
+      <div class="card"><h2 style="margin-top:0">Gym days per week</h2><p class="small muted">Last 12 weeks</p><div id="c-visits"></div></div>
+      <div class="card"><h2 style="margin-top:0">Pounds lifted per week</h2><p class="small muted">Weight × sets × reps, all machines added up</p><div id="c-vol"></div></div>
+      ${machinesSorted.length ? `<div class="card"><h2 style="margin-top:0">Machine by machine</h2><p class="small muted">Strength change since your first visit</p><div id="c-mach"></div></div>` : ""}
+      <div class="card" style="padding:4px 14px 10px"><h2>🏆 Personal records</h2>
+        ${prs.length ? `<ul class="list">${prs.slice(0, 8).map((r) => `<li><a href="#/m/${r.e.machine_id}"><span><div>${esc((machineById(r.e.machine_id) || {}).name || "")}</div>
+          <div class="sub">${fmtLb(r.e.weight_lbs)} × ${r.e.reps} · ${fmtDay(r.e.performed_on)}</div></span><span class="pill up">▲ ${fmtPct1(r.gain)}</span></a></li>`).join("")}</ul>`
+          : `<p class="muted">Beat a previous visit on any machine to set your first record.</p>`}</div>`;
+
+    lineChart($("#c-idx"), [{ id: me, name: state.me.display_name, color: personColor(me), pts: idx }], { baseline: 100, weekly: true, label: "Strength trend", yFmt: (v) => `${Math.round(v)} (${fmtPct(v - 100)})`, empty: "Log a second visit on a machine to see your trend." });
+    barChart($("#c-visits"), visits.map((b) => ({ x: b.x, y: b.y, color: personColor(me), tip: `${b.y} gym day${b.y === 1 ? "" : "s"}` })), { int: true, yTick: (v) => Math.round(v), label: "Gym days per week" });
+    barChart($("#c-vol"), vol.map((b) => ({ x: b.x, y: b.y, color: personColor(me), tip: `${fmtBig(b.y)} lb lifted` })), { label: "Pounds lifted per week" });
+    if (machinesSorted.length) hbars($("#c-mach"), machinesSorted.map((r) => ({ label: r.m.name, value: r.p.change, href: `#/m/${r.m.id}` })));
+  }
+
+  function statsGroup(body, raw, sess) {
+    const people = state.profiles.filter((p) => raw.some((e) => e.user_id === p.id));
+    if (!people.length) { body.innerHTML = `<div class="card"><p>Nobody has logged a workout yet.</p></div>`; return; }
+    const rows = people.map((p) => {
+      const idx = strengthIndex(sess, p.id); const mine = raw.filter((e) => e.user_id === p.id);
+      return { p, idx, now: idx.length ? idx[idx.length - 1].y - 100 : 0,
+        days30: new Set(mine.filter((e) => daysAgo(e.performed_on) < 30).map((e) => e.performed_on)).size,
+        vol30: mine.filter((e) => daysAgo(e.performed_on) < 30).reduce((a, e) => a + volume(e), 0),
+        streak: weekStreak(new Set(mine.map((e) => e.performed_on))) };
+    });
+    const board = (key, fmt, title, emoji) => {
+      const sorted = [...rows].sort((a, b) => b[key] - a[key]);
+      return `<div class="card" style="padding:4px 14px 10px"><h2>${emoji} ${title}</h2><ol class="list rank">${sorted.map((r, i) => `
+        <li><a href="#/p/${r.p.id}"><span>${["🥇", "🥈", "🥉"][i] || `<span class="rank-n">${i + 1}</span>`} <span class="swatch" style="background:${personColor(r.p.id)}"></span>${esc(r.p.display_name)}</span><b>${fmt(r[key])}</b></a></li>`).join("")}</ol></div>`;
+    };
+    const groupVol = weeklyTotals(raw, 12, (b, e) => { b.y += volume(e); });
+    const groupDays = weeklyTotals(raw, 12, (b, e) => { b.set.add(e.user_id + e.performed_on); b.y = b.set.size; });
+    const totalDays = rows.reduce((a, r) => a + r.days30, 0), totalVol = rows.reduce((a, r) => a + r.vol30, 0);
+    const avgGain = rows.reduce((a, r) => a + r.now, 0) / rows.length;
+
+    body.innerHTML = `
+      <div class="stats">
+        <div class="stat"><div class="v ${avgGain > 0.5 ? "up" : avgGain < -0.5 ? "down" : ""}">${fmtPct(avgGain)}</div><div class="k">Group average strength gain</div></div>
+        <div class="stat"><div class="v">${totalDays}</div><div class="k">Gym days together, last 30</div></div>
+        <div class="stat"><div class="v">${fmtBig(totalVol)} lb</div><div class="k">Lifted by the group, last 30 days</div></div>
+      </div>
+      <div class="card"><h2 style="margin-top:0">Who's getting stronger</h2><p class="small muted">Each person's strength compared with their own start (100). Fair for everyone, whatever weight they lift.</p><div id="c-idx"></div></div>
+      ${board("now", fmtPct, "Biggest strength gain", "💪")}
+      ${board("days30", (v) => `${v} day${v === 1 ? "" : "s"}`, "Most gym days (last 30)", "📅")}
+      ${board("streak", (v) => `${v} wk${v === 1 ? "" : "s"}`, "Longest current streak", "🔥")}
+      <div class="card"><h2 style="margin-top:0">Group gym days per week</h2><p class="small muted">Last 12 weeks, everyone added up</p><div id="c-days"></div></div>
+      <div class="card"><h2 style="margin-top:0">Pounds lifted by the group</h2><p class="small muted">Per week, everyone added up</p><div id="c-vol"></div></div>`;
+
+    lineChart($("#c-idx"), rows.map((r) => ({ id: r.p.id, name: r.p.display_name, color: personColor(r.p.id), pts: r.idx })), { baseline: 100, weekly: true, label: "Strength trend by person", yFmt: (v) => `${fmtPct(v - 100)}` });
+    barChart($("#c-days"), groupDays.map((b) => ({ x: b.x, y: b.y, color: "var(--s1)", tip: `${b.y} gym day${b.y === 1 ? "" : "s"} in total` })), { int: true, yTick: (v) => Math.round(v), label: "Group gym days per week" });
+    barChart($("#c-vol"), groupVol.map((b) => ({ x: b.x, y: b.y, color: "var(--s1)", tip: `${fmtBig(b.y)} lb lifted` })), { label: "Group pounds lifted per week" });
+  }
+
+  // Horizontal bars for percent change, centred on 0 (green right = stronger, red left = weaker).
+  function hbars(host, items) {
+    const max = Math.max(5, ...items.map((i) => Math.abs(i.value)));
+    host.innerHTML = `<ul class="hbars">${items.map((i) => {
+      const w = (Math.abs(i.value) / max) * 50;
+      return `<li><a href="${i.href}"><span class="hb-label">${esc(i.label)}</span>
+        <span class="hb-track"><span class="hb-zero"></span><span class="hb-bar ${i.value >= 0 ? "pos" : "neg"}" style="${i.value >= 0 ? `left:50%` : `right:50%`};width:${w}%"></span></span>
+        <span class="hb-val ${i.value > 0.5 ? "up" : i.value < -0.5 ? "down" : ""}">${fmtPct(i.value)}</span></a></li>`;
+    }).join("")}</ul>`;
   }
 
   // ---------- group ----------
