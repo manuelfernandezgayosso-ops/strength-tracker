@@ -1,0 +1,650 @@
+/* Strength Tracker: a small shared gym log.
+   Plain JavaScript, no build step. Data lives in Supabase (see supabase-setup.sql). */
+(function () {
+  "use strict";
+
+  const cfg = window.APP_CONFIG || {};
+  const app = document.getElementById("app");
+  const topbar = document.getElementById("topbar");
+
+  const configured = cfg.SUPABASE_URL && !cfg.SUPABASE_URL.startsWith("PASTE");
+  if (!configured) {
+    app.innerHTML = `<div class="card"><h1>Almost ready</h1>
+      <p>The app isn't connected to its database yet. Add the Supabase details to <code>config.js</code>.</p></div>`;
+    return;
+  }
+
+  const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+  });
+
+  const state = { user: null, me: null, profiles: [], machines: [], recovery: false };
+  let cleanup = null; // stops the camera etc. when leaving a page
+
+  // ---------- small helpers ----------
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const $ = (sel, root = app) => root.querySelector(sel);
+  const fmtLb = (n) => `${Number(n).toLocaleString("en-CA", { maximumFractionDigits: 1 })} lb`;
+  const todayStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+  const parseDay = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+  const fmtDay = (s, withYear) => {
+    const d = parseDay(s);
+    const opts = { month: "short", day: "numeric" };
+    if (withYear || d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+    return d.toLocaleDateString("en-CA", opts);
+  };
+  const daysAgo = (s) => Math.round((parseDay(todayStr()) - parseDay(s)) / 86400000);
+  const relDay = (s) => { const n = daysAgo(s); return n === 0 ? "today" : n === 1 ? "yesterday" : n < 7 ? `${n} days ago` : fmtDay(s); };
+  // Estimated one-rep max (Epley). Lets us compare "100 lb x 12" with "110 lb x 8" fairly.
+  const strength = (e) => Number(e.weight_lbs) * (1 + e.reps / 30);
+  const pct = (a, b) => (a > 0 ? ((b - a) / a) * 100 : 0);
+  const fmtPct = (p) => `${p > 0 ? "+" : ""}${Math.round(p)}%`;
+
+  function toast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+  }
+  function fail(err, where) {
+    console.error(where, err);
+    toast((err && err.message) || "Something went wrong. Check your connection and try again.");
+  }
+
+  const personIndex = (id) => Math.max(0, state.profiles.findIndex((p) => p.id === id));
+  const personColor = (id) => `var(--s${(personIndex(id) % 8) + 1})`;
+  const personName = (id) => (state.profiles.find((p) => p.id === id) || {}).display_name || "Someone";
+  const machineById = (id) => state.machines.find((m) => m.id === id);
+  const machineLabel = (m) => (m ? `${m.name}${m.number ? ` · #${m.number}` : ""}` : "Machine");
+
+  // ---------- data ----------
+  async function loadShared() {
+    const [p, m] = await Promise.all([
+      sb.from("profiles").select("*").order("created_at"),
+      sb.from("machines").select("*").order("name"),
+    ]);
+    if (p.error) throw p.error;
+    if (m.error) throw m.error;
+    state.profiles = p.data; state.machines = m.data;
+    state.me = state.profiles.find((x) => x.id === state.user.id) || null;
+  }
+
+  // Supabase returns at most 1000 rows per request, so read in pages.
+  async function fetchEntries(filter) {
+    const out = []; const size = 1000;
+    for (let from = 0; ; from += size) {
+      let q = sb.from("entries").select("*").order("performed_on", { ascending: true }).order("created_at", { ascending: true }).range(from, from + size - 1);
+      if (filter) q = filter(q);
+      const { data, error } = await q;
+      if (error) throw error;
+      out.push(...data);
+      if (data.length < size) return out;
+    }
+  }
+
+  // One point per person per day: their strongest set that day.
+  function sessions(entries) {
+    const byKey = new Map();
+    for (const e of entries) {
+      const k = `${e.user_id}|${e.machine_id}|${e.performed_on}`;
+      const cur = byKey.get(k);
+      if (!cur || strength(e) > strength(cur)) byKey.set(k, e);
+    }
+    return [...byKey.values()].sort((a, b) => a.performed_on.localeCompare(b.performed_on));
+  }
+
+  function progressOf(list) { // list: sessions for one person on one machine, oldest first
+    if (!list.length) return null;
+    const first = list[0], last = list[list.length - 1];
+    const prev = list.length > 1 ? list[list.length - 2] : null;
+    const best = list.reduce((a, b) => (strength(b) > strength(a) ? b : a));
+    return {
+      first, last, prev, best, visits: list.length,
+      change: list.length > 1 ? pct(strength(first), strength(last)) : null,
+      sinceLast: prev ? pct(strength(prev), strength(last)) : null,
+    };
+  }
+
+  function trendBadge(p) {
+    if (p == null) return `<span class="pill">first visit</span>`;
+    const cls = p > 0.5 ? "up" : p < -0.5 ? "down" : "";
+    const arrow = p > 0.5 ? "▲" : p < -0.5 ? "▼" : "■";
+    return `<span class="pill ${cls}">${arrow} ${fmtPct(p)}</span>`;
+  }
+
+  // ---------- routing ----------
+  function route() {
+    if (cleanup) { try { cleanup(); } catch (_) {} cleanup = null; }
+    window.scrollTo(0, 0);
+    if (state.recovery) return viewNewPassword();
+    if (!state.user) { topbar.hidden = true; return viewAuth(); }
+    if (!state.me) { topbar.hidden = true; return viewName(); }
+    topbar.hidden = false;
+
+    const hash = location.hash.replace(/^#\/?/, "");
+    const [path, query] = hash.split("?");
+    const params = new URLSearchParams(query || "");
+    const parts = path.split("/").filter(Boolean);
+    const nav = parts[0] === "people" || parts[0] === "p" ? "people" : parts[0] === "me" ? "me" : "home";
+    document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === nav));
+
+    const views = {
+      "": viewHome, scan: viewScan, find: () => viewFind(params.get("num")),
+      new: () => viewNewMachine(params.get("qr"), params.get("num")),
+      m: () => viewMachine(parts[1]), people: viewPeople, p: () => viewPerson(parts[1]), me: viewMe,
+    };
+    const v = views[parts[0] || ""] || viewHome;
+    Promise.resolve(v()).catch((e) => { fail(e, "view"); app.innerHTML = `<div class="card"><p>Couldn't load this page.</p><a class="btn secondary" href="#/">Back home</a></div>`; });
+  }
+  window.addEventListener("hashchange", route);
+  const go = (h) => { if (location.hash === h) route(); else location.hash = h; };
+
+  // ---------- sign in ----------
+  function viewAuth(mode = "in") {
+    app.innerHTML = `
+      <div class="center" style="margin-top:28px">
+        <img src="icons/icon-192.png" alt="" width="72" height="72" style="border-radius:16px">
+        <h1>Strength Tracker</h1>
+        <p class="muted">Log your lifts. Watch the group get stronger.</p>
+      </div>
+      <div class="card">
+        <div class="tabs"><button data-mode="in" class="${mode === "in" ? "on" : ""}">Sign in</button><button data-mode="up" class="${mode === "up" ? "on" : ""}">Create account</button></div>
+        <form id="f" autocomplete="on">
+          ${mode === "up" ? `<label for="name">Your first name (what friends will see)</label><input id="name" required maxlength="40" autocomplete="given-name">` : ""}
+          <label for="email">Email</label><input id="email" type="email" required autocomplete="email" inputmode="email" autocapitalize="off">
+          <label for="pw">Password ${mode === "up" ? "(at least 6 characters)" : ""}</label>
+          <input id="pw" type="password" required minlength="6" autocomplete="${mode === "up" ? "new-password" : "current-password"}">
+          <p class="err" id="err"></p>
+          <button type="submit">${mode === "up" ? "Create account" : "Sign in"}</button>
+        </form>
+        ${mode === "in" ? `<p class="center"><button class="link" id="forgot">Forgot password?</button></p>` : ""}
+      </div>`;
+    app.querySelectorAll("[data-mode]").forEach((b) => b.onclick = () => viewAuth(b.dataset.mode));
+    const err = $("#err");
+    $("#f").onsubmit = async (ev) => {
+      ev.preventDefault(); err.textContent = "";
+      const btn = $("button[type=submit]"); btn.disabled = true;
+      const email = $("#email").value.trim(), password = $("#pw").value;
+      try {
+        if (mode === "up") {
+          const name = $("#name").value.trim();
+          const { data, error } = await sb.auth.signUp({ email, password, options: { data: { display_name: name } } });
+          if (error) throw error;
+          if (!data.session) { err.textContent = "Check your email to confirm your account, then sign in here."; btn.disabled = false; return; }
+        } else {
+          const { error } = await sb.auth.signInWithPassword({ email, password });
+          if (error) throw error;
+        }
+      } catch (e) {
+        err.textContent = /invalid login/i.test(e.message) ? "Email or password is wrong." : e.message;
+        btn.disabled = false;
+      }
+    };
+    const forgot = $("#forgot");
+    if (forgot) forgot.onclick = async () => {
+      const email = $("#email").value.trim();
+      if (!email) { err.textContent = "Type your email above first, then tap Forgot password."; return; }
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+      err.textContent = error ? error.message : "If that email has an account, a reset link is on its way.";
+    };
+  }
+
+  function viewNewPassword() {
+    topbar.hidden = true;
+    app.innerHTML = `<div class="card"><h1>Choose a new password</h1>
+      <form id="f"><label for="pw">New password</label><input id="pw" type="password" minlength="6" required autocomplete="new-password">
+      <p class="err" id="err"></p><button>Save password</button></form></div>`;
+    $("#f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const { error } = await sb.auth.updateUser({ password: $("#pw").value });
+      if (error) { $("#err").textContent = error.message; return; }
+      state.recovery = false; toast("Password updated"); go("#/");
+    };
+  }
+
+  function viewName() {
+    const suggested = (state.user.user_metadata || {}).display_name || "";
+    app.innerHTML = `<div class="card" style="margin-top:28px"><h1>Welcome!</h1>
+      <p class="muted">What name should your friends see?</p>
+      <form id="f"><label for="name">First name</label><input id="name" required maxlength="40" value="${esc(suggested)}" autocomplete="given-name">
+      <p class="err" id="err"></p><button>Continue</button></form></div>`;
+    $("#f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const { error } = await sb.from("profiles").upsert({ id: state.user.id, display_name: $("#name").value.trim() });
+      if (error) { $("#err").textContent = error.message; return; }
+      await loadShared(); route();
+    };
+  }
+
+  // ---------- home ----------
+  async function viewHome() {
+    app.innerHTML = `
+      <h1>Hi ${esc(state.me.display_name)} 👋</h1>
+      <a class="btn btn-scan" href="#/scan">📷 Scan a machine</a>
+      <form id="numf" class="row" style="margin-top:10px">
+        <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="or type sticker number, e.g. 071" aria-label="Sticker number">
+        <button class="secondary" style="flex:0 0 auto;width:auto;margin:0">Go</button>
+      </form>
+      <div id="mine"><p class="muted center pad">Loading…</p></div>`;
+    $("#numf").onsubmit = (ev) => { ev.preventDefault(); const n = $("#num").value.trim(); if (n) go(`#/find?num=${encodeURIComponent(n)}`); };
+
+    const all = sessions(await fetchEntries());
+    const mine = all.filter((e) => e.user_id === state.user.id);
+    const myMachines = new Map();
+    for (const e of mine) { if (!myMachines.has(e.machine_id)) myMachines.set(e.machine_id, []); myMachines.get(e.machine_id).push(e); }
+    const myRows = [...myMachines.entries()]
+      .map(([id, list]) => ({ m: machineById(id), p: progressOf(list) }))
+      .filter((r) => r.m)
+      .sort((a, b) => b.p.last.performed_on.localeCompare(a.p.last.performed_on));
+    const others = state.machines.filter((m) => !myMachines.has(m.id));
+    const recent = all.slice(-12).reverse();
+
+    $("#mine").innerHTML = `
+      <h2>Your machines</h2>
+      ${myRows.length ? `<div class="card" style="padding:4px 14px"><ul class="list">${myRows.map((r) => `
+        <li><a href="#/m/${r.m.id}"><span><div>${esc(r.m.name)}</div><div class="sub">${fmtLb(r.p.last.weight_lbs)} × ${r.p.last.reps} · ${relDay(r.p.last.performed_on)}</div></span>
+        <span class="chev">${trendBadge(r.p.change)}</span></a></li>`).join("")}</ul></div>`
+        : `<div class="card"><p>No workouts yet. At the gym, tap <b>Scan a machine</b> and point your camera at the red GoodLife sticker.</p></div>`}
+      ${others.length ? `<h2>Other machines the group uses</h2><div class="card" style="padding:4px 14px"><ul class="list">${others.map((m) => `
+        <li><a href="#/m/${m.id}"><span>${esc(m.name)}</span><span class="sub chev">${m.number ? "#" + esc(m.number) : ""}</span></a></li>`).join("")}</ul></div>` : ""}
+      ${recent.length ? `<h2>Latest from the group</h2><div class="card" style="padding:4px 14px"><ul class="list">${recent.map((e) => `
+        <li><a href="#/m/${e.machine_id}"><span><div><span class="swatch" style="background:${personColor(e.user_id)}"></span>${esc(personName(e.user_id))} · ${esc((machineById(e.machine_id) || {}).name || "")}</div>
+        <div class="sub">${fmtLb(e.weight_lbs)} × ${e.reps} reps, ${e.sets} sets</div></span><span class="sub">${relDay(e.performed_on)}</span></a></li>`).join("")}</ul></div>` : ""}`;
+  }
+
+  // ---------- scanning ----------
+  function isHoistCode(text) { return /goo\.gl\/yB09d|hoistfitness/i.test(text); }
+
+  async function viewScan() {
+    app.innerHTML = `
+      <h1>Scan a machine</h1>
+      <p class="muted">Point the camera at the <b>red GoodLife sticker</b> (the one with the 3-digit number).</p>
+      <div class="scanner"><video id="v" playsinline muted autoplay></video><div class="frame"></div></div>
+      <p class="err" id="err"></p>
+      <form id="numf" class="row">
+        <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Won't scan? Type the number" aria-label="Sticker number">
+        <button class="secondary" style="flex:0 0 auto;width:auto;margin:0">Go</button>
+      </form>`;
+    $("#numf").onsubmit = (ev) => { ev.preventDefault(); const n = $("#num").value.trim(); if (n) go(`#/find?num=${encodeURIComponent(n)}`); };
+
+    const video = $("#v"), err = $("#err");
+    let stream = null, raf = 0, stopped = false, lastWarn = 0;
+    cleanup = () => { stopped = true; cancelAnimationFrame(raf); if (stream) stream.getTracks().forEach((t) => t.stop()); };
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      err.textContent = "This browser can't use the camera here. Type the sticker number instead."; return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 } }, audio: false });
+    } catch (e) {
+      err.textContent = e.name === "NotAllowedError"
+        ? "Camera access was blocked. On iPhone: Settings › Safari › Camera › Allow, then try again. Or type the number below."
+        : "Couldn't start the camera. Type the sticker number below instead.";
+      return;
+    }
+    if (stopped) { stream.getTracks().forEach((t) => t.stop()); return; }
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const tick = () => {
+      if (stopped) return;
+      if (video.readyState >= 2 && video.videoWidth) {
+        const scale = Math.min(1, 800 / video.videoWidth);
+        canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = window.jsQR(img.data, img.width, img.height, { inversionAttempts: "attemptBoth" });
+        if (code && code.data) {
+          const text = code.data.trim();
+          if (isHoistCode(text)) {
+            if (Date.now() - lastWarn > 2500) { lastWarn = Date.now(); err.textContent = "That's the white Hoist code. Scan the red GoodLife sticker instead."; }
+          } else {
+            if (navigator.vibrate) navigator.vibrate(60);
+            cleanup(); cleanup = null;
+            return handleScan(text);
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+
+  async function handleScan(text) {
+    await loadShared();
+    const m = state.machines.find((x) => x.qr_code === text);
+    if (m) return go(`#/m/${m.id}`);
+    go(`#/new?qr=${encodeURIComponent(text)}`);
+  }
+
+  async function viewFind(num) {
+    const n = String(num || "").replace(/\D/g, "");
+    if (!n) return go("#/");
+    await loadShared();
+    const m = state.machines.find((x) => x.number === n || (x.number && Number(x.number) === Number(n)));
+    if (m) return go(`#/m/${m.id}`);
+    go(`#/new?num=${encodeURIComponent(n)}`);
+  }
+
+  const COMMON = ["Chest Press", "Shoulder Press", "Lat Pulldown", "Seated Row", "Leg Press", "Leg Extension", "Seated Leg Curl", "Lying Leg Curl",
+    "Pec Fly / Rear Delt", "Biceps Curl", "Triceps Extension", "Triceps Press", "Ab Crunch", "Back Extension", "Hip Abductor", "Hip Adductor",
+    "Calf Raise", "Glute Kickback", "Assisted Chin / Dip", "Smith Machine", "Cable Crossover"];
+
+  function viewNewMachine(qr, num) {
+    app.innerHTML = `
+      <h1>New machine</h1>
+      <p class="muted">Nobody in the group has used this one yet. Name it once and everyone will get it automatically next time.</p>
+      <form id="f" class="card">
+        <label for="num">Number on the red GoodLife sticker</label>
+        <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="e.g. 071" value="${esc(num || "")}">
+        <label for="name">Machine name</label>
+        <input id="name" list="names" required maxlength="60" placeholder="e.g. Shoulder Press" autocomplete="off">
+        <datalist id="names">${COMMON.map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+        ${qr ? `<p class="small muted" style="margin-top:10px">✓ Sticker scanned</p>` : ""}
+        <p class="err" id="err"></p>
+        <button>Save machine</button>
+      </form>`;
+    $(num ? "#name" : "#num").focus();
+    $("#f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const btn = $("#f button"); btn.disabled = true;
+      const number = $("#num").value.replace(/\D/g, "") || null;
+      const name = $("#name").value.trim();
+      try {
+        await loadShared();
+        // Someone may already have added this machine by typing its number.
+        const existing = number && state.machines.find((x) => x.number === number);
+        if (existing) {
+          if (qr && !existing.qr_code) await sb.from("machines").update({ qr_code: qr }).eq("id", existing.id);
+          await loadShared();
+          toast(`That's ${existing.name}, already in the app`);
+          return go(`#/m/${existing.id}`);
+        }
+        const { data, error } = await sb.from("machines").insert({ name, number, qr_code: qr || null, created_by: state.user.id }).select().single();
+        if (error) throw error;
+        await loadShared();
+        go(`#/m/${data.id}`);
+      } catch (e) { $("#err").textContent = e.message; btn.disabled = false; }
+    };
+  }
+
+  // ---------- machine page ----------
+  async function viewMachine(id) {
+    let m = machineById(id);
+    if (!m) { await loadShared(); m = machineById(id); }
+    if (!m) { app.innerHTML = `<div class="card"><p>That machine wasn't found.</p><a class="btn secondary" href="#/">Back home</a></div>`; return; }
+
+    const raw = await fetchEntries((q) => q.eq("machine_id", id));
+    const all = sessions(raw);
+    const mine = all.filter((e) => e.user_id === state.user.id);
+    const myRaw = raw.filter((e) => e.user_id === state.user.id);
+    const last = myRaw[myRaw.length - 1];
+    const p = progressOf(mine);
+
+    app.innerHTML = `
+      <div class="spread"><h1 id="title">${esc(m.name)}</h1>${m.number ? `<span class="pill">#${esc(m.number)}</span>` : ""}</div>
+      <p><button class="link" id="rename">Rename</button>${m.qr_code ? "" : ` · <a class="link" href="#/scan" style="color:var(--accent);text-decoration:none">Link sticker QR</a>`}</p>
+
+      <form id="log" class="card">
+        <div class="spread"><h2 style="margin:0">Log today</h2><span class="small muted">${last ? `Last time: ${fmtLb(last.weight_lbs)} × ${last.reps}, ${last.sets} sets` : ""}</span></div>
+        <label for="w">Weight (lb)</label>
+        <div class="row">
+          <button type="button" class="secondary" data-step="-5" style="flex:0 0 56px;margin:0">−5</button>
+          <input id="w" class="big" inputmode="decimal" required value="${last ? Number(last.weight_lbs) : ""}" placeholder="0">
+          <button type="button" class="secondary" data-step="5" style="flex:0 0 56px;margin:0">+5</button>
+        </div>
+        <div class="row">
+          <div><label for="s">Sets</label><input id="s" class="big" inputmode="numeric" required value="${last ? last.sets : 3}"></div>
+          <div><label for="r">Reps</label><input id="r" class="big" inputmode="numeric" required value="${last ? last.reps : 10}"></div>
+        </div>
+        <label for="d">Date</label><input id="d" type="date" value="${todayStr()}" max="${todayStr()}">
+        <p class="err" id="err"></p>
+        <button id="save">Save</button>
+      </form>
+
+      ${p ? `<div class="card"><h2 style="margin-top:0">Your progress</h2>${progressTiles(p)}${verdict(p)}</div>` : ""}
+
+      <div class="card"><h2 style="margin-top:0">Weight over time</h2>
+        <p class="small muted">Heaviest weight each visit. Tap a point for details.</p>
+        <div id="chart"></div></div>
+
+      <div class="card" style="padding:4px 14px 10px"><h2>History</h2><ul class="list" id="hist"></ul></div>`;
+
+    $("#rename").onclick = async () => {
+      const name = window.prompt("Machine name", m.name);
+      if (!name || !name.trim() || name.trim() === m.name) return;
+      const { error } = await sb.from("machines").update({ name: name.trim() }).eq("id", m.id);
+      if (error) return fail(error, "rename");
+      await loadShared(); route();
+    };
+    app.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => {
+      const w = $("#w"); const v = Math.max(0, (parseFloat(w.value) || 0) + Number(b.dataset.step)); w.value = v;
+    });
+    $("#log").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const weight = parseFloat($("#w").value), sets = parseInt($("#s").value, 10), reps = parseInt($("#r").value, 10);
+      const err = $("#err");
+      if (!(weight >= 0) || !(sets >= 1 && sets <= 20) || !(reps >= 1 && reps <= 100)) { err.textContent = "Check the numbers: weight, sets (1–20) and reps (1–100)."; return; }
+      const btn = $("#save"); btn.disabled = true;
+      const row = { user_id: state.user.id, machine_id: m.id, weight_lbs: weight, sets, reps, performed_on: $("#d").value || todayStr() };
+      const { error } = await sb.from("entries").insert(row);
+      if (error) { btn.disabled = false; return fail(error, "save"); }
+      const wasBest = p && strength(row) > strength(p.best);
+      toast(wasBest ? "Saved. New personal best! 💪" : "Saved ✓");
+      route();
+    };
+
+    renderChart($("#chart"), all);
+    renderHistory($("#hist"), [...raw].reverse());
+  }
+
+  function progressTiles(p) {
+    return `<div class="stats">
+      <div class="stat"><div class="v">${fmtLb(p.last.weight_lbs)}</div><div class="k">Latest (× ${p.last.reps})</div></div>
+      <div class="stat"><div class="v">${fmtLb(p.best.weight_lbs)}</div><div class="k">Best (× ${p.best.reps})</div></div>
+      <div class="stat"><div class="v ${p.change > 0.5 ? "up" : p.change < -0.5 ? "down" : ""}">${p.change == null ? "–" : fmtPct(p.change)}</div><div class="k">Strength since ${fmtDay(p.first.performed_on)}</div></div>
+      <div class="stat"><div class="v">${p.visits}</div><div class="k">Visits</div></div>
+    </div>`;
+  }
+  function verdict(p) {
+    if (p.visits < 2) return `<p class="small muted" style="margin-top:10px">Log a second visit to see if you're improving.</p>`;
+    const c = p.change, s = p.sinceLast;
+    const line = c > 0.5 ? `Yes, you're getting stronger: up ${Math.round(c)}% since you started.` : c < -0.5 ? `You're ${Math.round(-c)}% below where you started. Keep at it.` : "Holding steady since you started.";
+    const vsLast = s > 0.5 ? ` Better than last time (${fmtPct(s)}).` : s < -0.5 ? ` A bit lower than last time (${fmtPct(s)}).` : " Same as last time.";
+    return `<p style="margin-top:12px">${line}${vsLast}</p><p class="small muted">"Strength" combines weight and reps, so 100 lb × 12 counts as stronger than 100 lb × 8.</p>`;
+  }
+
+  function renderHistory(ul, rows) {
+    const show = (n) => {
+      ul.innerHTML = rows.slice(0, n).map((e) => `
+        <li><div class="item"><span><div><span class="swatch" style="background:${personColor(e.user_id)}"></span>${esc(personName(e.user_id))}</div>
+        <div class="sub">${fmtLb(e.weight_lbs)} × ${e.reps} reps, ${e.sets} sets</div></span>
+        <span class="sub">${fmtDay(e.performed_on)}${e.user_id === state.user.id ? ` <button class="danger-link" data-del="${e.id}" aria-label="Delete">Delete</button>` : ""}</span></div></li>`).join("")
+        + (rows.length > n ? `<li><button class="link" id="more">Show more</button></li>` : "")
+        + (rows.length ? "" : `<li><p class="muted">Nothing logged yet.</p></li>`);
+      const more = ul.querySelector("#more"); if (more) more.onclick = () => show(n + 20);
+      ul.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+        if (!window.confirm("Delete this entry?")) return;
+        const { error } = await sb.from("entries").delete().eq("id", b.dataset.del);
+        if (error) return fail(error, "delete");
+        toast("Deleted"); route();
+      });
+    };
+    show(10);
+  }
+
+  // ---------- chart (plain SVG, one line per person) ----------
+  function renderChart(host, sess) {
+    if (!sess.length) { host.innerHTML = `<p class="muted">The chart appears after the first workout.</p>`; return; }
+    const people = [...new Set(sess.map((e) => e.user_id))].sort((a, b) => personIndex(a) - personIndex(b));
+    const hidden = new Set();
+    let W = 600; const H = 240, L = 40, R = 12, T = 16, B = 28;
+    const tip = document.createElement("div"); tip.className = "tip";
+
+    const draw = () => {
+      W = Math.max(280, Math.round(host.clientWidth || 600)); // draw at real pixel size so text stays readable
+      const shown = sess.filter((e) => !hidden.has(e.user_id));
+      const days = sess.map((e) => parseDay(e.performed_on).getTime());
+      let x0 = Math.min(...days), x1 = Math.max(...days);
+      if (x0 === x1) { x0 -= 3 * 86400000; x1 += 3 * 86400000; }
+      const ws = (shown.length ? shown : sess).map((e) => Number(e.weight_lbs));
+      let y0 = Math.min(...ws), y1 = Math.max(...ws);
+      const padY = Math.max(5, (y1 - y0) * 0.15); y0 = Math.max(0, y0 - padY); y1 = y1 + padY;
+      const step = niceStep((y1 - y0) / 4); y0 = Math.floor(y0 / step) * step; y1 = Math.ceil(y1 / step) * step;
+      const X = (t) => L + ((t - x0) / (x1 - x0)) * (W - L - R);
+      const Y = (v) => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+
+      let g = "";
+      for (let v = y0; v <= y1 + 1e-9; v += step) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text class="axis" x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${Math.round(v)}</text>`;
+      const ticks = 4;
+      for (let i = 0; i <= ticks; i++) {
+        const t = x0 + ((x1 - x0) * i) / ticks; const d = new Date(t);
+        const s = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        g += `<text class="axis" x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === ticks ? "end" : "middle"}">${fmtDay(s)}</text>`;
+      }
+      let lines = "", dots = "", labels = "";
+      for (const id of people) {
+        if (hidden.has(id)) continue;
+        const pts = shown.filter((e) => e.user_id === id).map((e) => [X(parseDay(e.performed_on).getTime()), Y(Number(e.weight_lbs)), e]);
+        const c = personColor(id);
+        if (pts.length > 1) lines += `<polyline class="series" style="stroke:${c}" points="${pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ")}"/>`;
+        dots += pts.map((p) => `<circle class="dot" cx="${p[0]}" cy="${p[1]}" r="4.5" style="fill:${c}"/>`).join("");
+        if (people.length <= 4 && pts.length) { const lp = pts[pts.length - 1]; labels += `<text class="dlabel" x="${Math.min(lp[0], W - R - 2)}" y="${lp[1] - 9}" text-anchor="end">${esc(personName(id))}</text>`; }
+      }
+      host.innerHTML = `
+        ${people.length > 1 ? `<div class="legend">${people.map((id) => `<button type="button" data-p="${id}" class="${hidden.has(id) ? "off" : ""}"><span class="swatch" style="background:${personColor(id)}"></span>${esc(personName(id))}</button>`).join("")}</div>` : ""}
+        <div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Weight over time by person">
+          ${g}${lines}<line class="cross" id="cross" x1="0" x2="0" y1="${T}" y2="${H - B}" style="display:none"/>${dots}${labels}
+          <rect id="hit" x="0" y="0" width="${W}" height="${H}" fill="transparent"/></svg></div>`;
+      host.querySelector(".chart").appendChild(tip);
+      host.querySelectorAll("[data-p]").forEach((b) => b.onclick = () => {
+        const id = b.dataset.p;
+        if (hidden.has(id)) hidden.delete(id); else if (hidden.size < people.length - 1) hidden.add(id);
+        draw();
+      });
+
+      // Hover / tap: snap to the nearest visit date and list everyone's lift that day.
+      const svg = host.querySelector("svg"), cross = host.querySelector("#cross");
+      const dates = [...new Set(shown.map((e) => e.performed_on))];
+      const move = (ev) => {
+        const r = svg.getBoundingClientRect();
+        const px = ((ev.clientX - r.left) / r.width) * W;
+        let best = null, bd = Infinity;
+        for (const d of dates) { const dx = Math.abs(X(parseDay(d).getTime()) - px); if (dx < bd) { bd = dx; best = d; } }
+        if (!best) return;
+        const cx = X(parseDay(best).getTime());
+        cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.style.display = "";
+        const rows = shown.filter((e) => e.performed_on === best).sort((a, b) => personIndex(a.user_id) - personIndex(b.user_id));
+        tip.innerHTML = `<b>${fmtDay(best, true)}</b>` + rows.map((e) => `<div><span class="swatch" style="background:${personColor(e.user_id)}"></span>${esc(personName(e.user_id))}: ${fmtLb(e.weight_lbs)} × ${e.reps}</div>`).join("");
+        tip.style.display = "block";
+        const left = (cx / W) * r.width; const tw = tip.offsetWidth;
+        tip.style.left = `${Math.min(Math.max(0, left + 12 + tw > r.width ? left - tw - 12 : left + 12), r.width - tw)}px`;
+        tip.style.top = "8px";
+      };
+      const leave = (ev) => { if (ev.pointerType !== "mouse") return; tip.style.display = "none"; cross.style.display = "none"; }; // on a phone, keep it open after the finger lifts
+      svg.addEventListener("pointermove", move); svg.addEventListener("pointerdown", move); svg.addEventListener("pointerleave", leave);
+    };
+    draw();
+  }
+  function niceStep(raw) {
+    const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-6))));
+    const n = raw / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+  }
+
+  // ---------- group ----------
+  function summarize(sess, userId) {
+    const mine = sess.filter((e) => e.user_id === userId);
+    const byM = new Map();
+    for (const e of mine) { if (!byM.has(e.machine_id)) byM.set(e.machine_id, []); byM.get(e.machine_id).push(e); }
+    const rows = [...byM.entries()].map(([mid, list]) => ({ m: machineById(mid), p: progressOf(list) })).filter((r) => r.m);
+    const comparable = rows.filter((r) => r.p.change != null);
+    const improving = comparable.filter((r) => r.p.change > 0.5).length;
+    const avg = comparable.length ? comparable.reduce((a, r) => a + r.p.change, 0) / comparable.length : null;
+    const visitDays = new Set(mine.map((e) => e.performed_on));
+    const last30 = [...visitDays].filter((d) => daysAgo(d) < 30).length;
+    const lastDay = mine.length ? mine[mine.length - 1].performed_on : null;
+    return { rows, comparable, improving, avg, last30, lastDay };
+  }
+
+  async function viewPeople() {
+    app.innerHTML = `<h1>The group</h1><div id="list"><p class="muted center pad">Loading…</p></div>`;
+    const sess = sessions(await fetchEntries());
+    const cards = state.profiles.map((p) => ({ p, s: summarize(sess, p.id) }))
+      .sort((a, b) => (b.s.avg ?? -1e9) - (a.s.avg ?? -1e9));
+    $("#list").innerHTML = cards.map(({ p, s }) => `
+      <a class="card" href="#/p/${p.id}" style="display:block;text-decoration:none">
+        <div class="spread"><b><span class="swatch" style="background:${personColor(p.id)}"></span>${esc(p.display_name)}${p.id === state.user.id ? " (you)" : ""}</b>
+          ${s.avg == null ? `<span class="pill">getting started</span>` : trendBadge(s.avg)}</div>
+        <p class="small muted">${s.comparable.length ? `Stronger on ${s.improving} of ${s.comparable.length} machine${s.comparable.length === 1 ? "" : "s"}` : `${s.rows.length} machine${s.rows.length === 1 ? "" : "s"} logged`}
+          · ${s.last30} gym day${s.last30 === 1 ? "" : "s"} in the last 30 · ${s.lastDay ? "last went " + relDay(s.lastDay) : "no workouts yet"}</p>
+      </a>`).join("") + `<p class="small muted">Percent is the average strength change since each person started, across their machines.</p>`;
+  }
+
+  async function viewPerson(id) {
+    const person = state.profiles.find((p) => p.id === id);
+    if (!person) return go("#/people");
+    app.innerHTML = `<h1><span class="swatch" style="background:${personColor(id)};width:14px;height:14px"></span>${esc(person.display_name)}</h1><div id="list"><p class="muted center pad">Loading…</p></div>`;
+    const sess = sessions(await fetchEntries((q) => q.eq("user_id", id)));
+    const s = summarize(sess, id);
+    $("#list").innerHTML = `
+      <div class="stats" style="margin:10px 0">
+        <div class="stat"><div class="v ${s.avg > 0.5 ? "up" : s.avg < -0.5 ? "down" : ""}">${s.avg == null ? "–" : fmtPct(s.avg)}</div><div class="k">Average strength change</div></div>
+        <div class="stat"><div class="v">${s.last30}</div><div class="k">Gym days, last 30</div></div>
+        <div class="stat"><div class="v">${s.rows.length}</div><div class="k">Machines</div></div>
+      </div>
+      ${s.rows.length ? `<div class="card" style="padding:4px 14px"><ul class="list">${s.rows.sort((a, b) => b.p.last.performed_on.localeCompare(a.p.last.performed_on)).map((r) => `
+        <li><a href="#/m/${r.m.id}"><span><div>${esc(r.m.name)}</div>
+        <div class="sub">${fmtLb(r.p.first.weight_lbs)} → ${fmtLb(r.p.last.weight_lbs)} · ${r.p.visits} visit${r.p.visits === 1 ? "" : "s"}</div></span>
+        <span class="chev">${trendBadge(r.p.change)}</span></a></li>`).join("")}</ul></div>` : `<div class="card"><p class="muted">No workouts logged yet.</p></div>`}`;
+  }
+
+  // ---------- me ----------
+  function viewMe() {
+    const standalone = window.navigator.standalone || window.matchMedia("(display-mode: standalone)").matches;
+    app.innerHTML = `
+      <h1>Me</h1>
+      <form id="f" class="card"><label for="name">Name friends see</label><input id="name" maxlength="40" required value="${esc(state.me.display_name)}">
+        <button>Save name</button></form>
+      ${standalone ? "" : `<div class="card"><h2 style="margin-top:0">Put the app on your home screen</h2>
+        <ol style="padding-left:20px;margin:0"><li>Open this page in <b>Safari</b>.</li><li>Tap the <b>Share</b> button (square with an arrow).</li>
+        <li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li></ol></div>`}
+      <div class="card"><p class="small muted">Signed in as ${esc(state.user.email)}</p><button class="secondary" id="out">Sign out</button></div>`;
+    $("#f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const { error } = await sb.from("profiles").update({ display_name: $("#name").value.trim() }).eq("id", state.user.id);
+      if (error) return fail(error, "name");
+      await loadShared(); toast("Saved ✓");
+    };
+    $("#out").onclick = async () => { await sb.auth.signOut(); };
+  }
+
+  // ---------- start ----------
+  let booted = false;
+  sb.auth.onAuthStateChange(async (event, session) => {
+    if (event === "PASSWORD_RECOVERY") state.recovery = true;
+    const newUser = session ? session.user : null;
+    const changed = (newUser && newUser.id) !== (state.user && state.user.id);
+    state.user = newUser;
+    if (event === "TOKEN_REFRESHED" || (booted && !changed && event !== "PASSWORD_RECOVERY")) return;
+    booted = true;
+    // Defer so we don't call Supabase from inside its own auth callback.
+    setTimeout(async () => {
+      if (state.user) {
+        try {
+          await loadShared();
+          // New accounts: create the profile from the name typed at sign-up.
+          const name = ((state.user.user_metadata || {}).display_name || "").trim();
+          if (!state.me && name) {
+            const { error } = await sb.from("profiles").upsert({ id: state.user.id, display_name: name.slice(0, 40) });
+            if (!error) await loadShared();
+          }
+        } catch (e) { fail(e, "load"); }
+      } else { state.me = null; state.profiles = []; state.machines = []; }
+      route();
+    }, 0);
+  });
+})();
