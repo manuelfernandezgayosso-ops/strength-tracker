@@ -170,3 +170,15 @@ button:disabled { opacity: .5; }
 .pill.up { color: var(--good); }
 .pill.down { color: var(--bad); }
 .chart .halo { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+
+/* Dumbbells, machine photos, edit */
+.withthumb { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.thumb { flex: 0 0 40px; width: 40px; height: 40px; border-radius: 8px; object-fit: cover; background: var(--bg); }
+.thumb.icon { display: inline-flex; align-items: center; justify-content: center; font-size: 22px; }
+.machine-photo { display: block; width: 100%; max-height: 320px; object-fit: cover; border-radius: 14px; margin: 8px 0; border: 1px solid var(--line); }
+.photo-pick img { display: block; width: 100%; max-height: 240px; object-fit: cover; border-radius: 10px; margin-bottom: 8px; }
+label.link { display: inline; color: var(--accent); font-size: 16px; margin: 0; cursor: pointer; font-weight: 500; }
+button.edit-link { background: none; color: var(--accent); width: auto; padding: 4px 6px; margin: 0; font-size: 14px; font-weight: 500; }
+.right { text-align: right; }
+.edit-form { padding: 8px 0 12px; }
+.edit-form .row button { margin-top: 10px; }
