@@ -70,3 +70,16 @@ grant select, insert, update on public.profiles to authenticated;
 grant select, insert, update on public.machines to authenticated;
 grant select, insert, update, delete on public.entries to authenticated;
 revoke all on public.profiles, public.machines, public.entries from anon;
+
+-- Added 2026-12-05 (also in migrations/2026-12-05-dumbbells-and-photos.sql):
+-- dumbbell exercises and machine photos.
+alter table public.machines add column if not exists kind text not null default 'machine';
+alter table public.machines drop constraint if exists machines_kind_check;
+alter table public.machines add constraint machines_kind_check check (kind in ('machine', 'dumbbell'));
+alter table public.machines add column if not exists photo_path text check (char_length(photo_path) <= 200);
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('machine-photos', 'machine-photos', true, 5242880, array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update set public = true, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+drop policy if exists "machine photos upload" on storage.objects;
+create policy "machine photos upload" on storage.objects for insert to authenticated
+  with check (bucket_id = 'machine-photos');
