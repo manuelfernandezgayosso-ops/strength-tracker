@@ -8,7 +8,9 @@ It runs in the iPhone's browser and can be added to the home screen like a norma
 - Sign in with email and password.
 - Scan the red GoodLife sticker on a machine (or type its 3-digit number). The first scan of a machine
   asks for its name; after that the whole group gets it automatically.
-- Log weight (lb), sets and reps for each visit.
+- Log weight (lb), sets and reps for each visit. Sets and reps are dropdowns; after saving, the form stays on screen with a "Saved" note so the next set is quick.
+- **Gyms**: GoodLife sticker numbers and QR codes differ per club, so each machine belongs to a gym (GoodLife location). Everyone picks the gym they're at on Home (or Me), and can add a new location from the same dropdown. Dumbbell exercises are shared by all gyms; stats count every gym.
+- Home also has a dropdown to pick any machine at your gym or any dumbbell exercise.
 - Fix a logged entry with **Edit** (or remove it with **Delete**). Only your own entries.
 - **Dumbbells**: free-weight exercises with no sticker. Weight is logged per dumbbell ("25 lb each").
 - **Machine photos**: take a photo of a machine (handy when its name isn't on it). Photos are stored in the Supabase Storage bucket `machine-photos`.
