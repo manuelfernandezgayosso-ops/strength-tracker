@@ -182,3 +182,12 @@ button.edit-link { background: none; color: var(--accent); width: auto; padding:
 .right { text-align: right; }
 .edit-form { padding: 8px 0 12px; }
 .edit-form .row button { margin-top: 10px; }
+
+/* Dropdowns: show an arrow, since the default one is hidden by appearance:none */
+select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23888' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 12px center; padding-right: 34px;
+}
+select.big { font-size: 26px; font-weight: 600; text-align: center; text-align-last: center; padding: 10px 30px 10px 10px; }
+#log { scroll-margin-top: calc(env(safe-area-inset-top) + 64px); }
+.saved { color: var(--good); font-weight: 600; margin-top: 10px; }

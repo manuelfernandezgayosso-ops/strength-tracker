@@ -18,7 +18,7 @@
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
   });
 
-  const state = { user: null, me: null, profiles: [], machines: [], recovery: false };
+  const state = { user: null, me: null, profiles: [], machines: [], gyms: [], gymsReady: false, recovery: false };
   let cleanup = null; // stops the camera etc. when leaving a page
 
   // ---------- small helpers ----------
@@ -44,6 +44,10 @@
   const fmtPct = (p) => `${p > 0 ? "+" : ""}${Math.round(p)}%`;
   const fmtPct1 = (p) => `${p > 0 ? "+" : ""}${Math.abs(p) < 10 ? p.toFixed(1) : Math.round(p)}%`;
 
+  // Close the iPhone keyboard. If a focused box disappears while the keyboard is open,
+  // Safari can leave the page scrolled somewhere odd.
+  function blurInput() { const a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); }
+
   function toast(msg) {
     const t = document.getElementById("toast");
     t.textContent = msg; t.classList.add("show");
@@ -62,6 +66,64 @@
   const isDumbbell = (m) => !!m && m.kind === "dumbbell";
   // Dumbbell weights are logged per dumbbell (the number printed on one dumbbell).
   const fmtW = (m, n) => `${fmtLb(n)}${isDumbbell(m) ? " each" : ""}`;
+  // ---------- gyms (GoodLife locations) ----------
+  // Sticker numbers and QR codes differ per club, so machines belong to a gym. Dumbbell
+  // exercises are the same everywhere. If the gyms update hasn't been run in Supabase yet
+  // (state.gymsReady false), the app behaves as before: one shared list of machines.
+  const gymById = (id) => state.gyms.find((g) => g.id === id);
+  const myGym = () => (state.gymsReady && state.me ? gymById(state.me.gym_id) || null : null);
+  const needGym = () => state.gymsReady && !myGym();
+  const atMyGym = (m) => !!m && (isDumbbell(m) || !state.gymsReady || m.gym_id === (myGym() || {}).id);
+  const machinesHere = () => state.machines.filter((m) => !isDumbbell(m) && atMyGym(m));
+  // <option> list for a numeric dropdown, e.g. sets 1–10. Keeps an unusual saved value selectable.
+  const numOpts = (from, to, val) => {
+    const nums = []; for (let i = from; i <= to; i++) nums.push(i);
+    if (val != null && !nums.includes(Number(val))) nums.push(Number(val));
+    return nums.sort((a, b) => a - b).map((n) => `<option value="${n}"${Number(val) === n ? " selected" : ""}>${n}</option>`).join("");
+  };
+  const OTHER = "__other";
+  // A dropdown of common names plus "Other…", which reveals a text box for anything else.
+  const namePicker = (id, names, placeholder) => `
+    <select id="${id}-sel"><option value="">Choose…</option>${names.map((n) => `<option>${esc(n)}</option>`).join("")}<option value="${OTHER}">Other (type a name)…</option></select>
+    <input id="${id}" maxlength="60" placeholder="${esc(placeholder)}" autocomplete="off" hidden style="margin-top:8px">`;
+  const wireNamePicker = (id) => {
+    const sel = $(`#${id}-sel`), inp = $(`#${id}`);
+    sel.onchange = () => { inp.hidden = sel.value !== OTHER; if (!inp.hidden) inp.focus(); };
+    return () => (sel.value === OTHER ? inp.value.trim() : sel.value);
+  };
+  async function setMyGym(gymId) {
+    const { error } = await sb.from("profiles").update({ gym_id: gymId }).eq("id", state.user.id);
+    if (error) throw error;
+    await loadShared();
+  }
+  async function addGym() {
+    const name = (window.prompt("Name of the GoodLife location (e.g. GoodLife Oakville Trafalgar)") || "").trim().slice(0, 80);
+    if (!name) return null;
+    const existing = state.gyms.find((g) => g.name.toLowerCase() === name.toLowerCase());
+    if (existing) return existing.id;
+    const { data, error } = await sb.from("gyms").insert({ name, created_by: state.user.id }).select().single();
+    if (error) throw error;
+    return data.id;
+  }
+  // Gym dropdown. The last option adds a new location.
+  const gymSelect = (id) => `<select id="${id}">
+      ${myGym() ? "" : `<option value="" selected>Choose your GoodLife location…</option>`}
+      ${state.gyms.map((g) => `<option value="${g.id}"${myGym() && myGym().id === g.id ? " selected" : ""}>${esc(g.name)}</option>`).join("")}
+      <option value="${OTHER}">+ Add another GoodLife location…</option></select>`;
+  const wireGymSelect = (id, after) => {
+    const sel = $(`#${id}`);
+    sel.onchange = async () => {
+      try {
+        let gid = sel.value;
+        if (gid === OTHER) gid = await addGym();
+        if (!gid) { sel.value = myGym() ? myGym().id : ""; return; }
+        await setMyGym(gid);
+        toast(`Gym: ${(myGym() || {}).name || ""}`);
+        after();
+      } catch (e) { fail(e, "gym"); sel.value = myGym() ? myGym().id : ""; }
+    };
+  };
+
   const photoUrl = (m) => (m && m.photo_path ? sb.storage.from(PHOTO_BUCKET).getPublicUrl(m.photo_path).data.publicUrl : "");
   // Small picture shown next to a machine in lists: its photo, or a dumbbell icon.
   const thumb = (m) => m && m.photo_path ? `<img class="thumb" src="${esc(photoUrl(m))}" alt="" loading="lazy">`
@@ -89,13 +151,15 @@
 
   // ---------- data ----------
   async function loadShared() {
-    const [p, m] = await Promise.all([
+    const [p, m, g] = await Promise.all([
       sb.from("profiles").select("*").order("created_at"),
       sb.from("machines").select("*").order("name"),
+      sb.from("gyms").select("*").order("name"),
     ]);
     if (p.error) throw p.error;
     if (m.error) throw m.error;
     state.profiles = p.data; state.machines = m.data;
+    state.gymsReady = !g.error; state.gyms = g.error ? [] : g.data;
     state.me = state.profiles.find((x) => x.id === state.user.id) || null;
   }
 
@@ -145,6 +209,7 @@
   // ---------- routing ----------
   function route() {
     if (cleanup) { try { cleanup(); } catch (_) {} cleanup = null; }
+    blurInput();
     window.scrollTo(0, 0);
     if (state.recovery) return viewNewPassword();
     if (!state.user) { topbar.hidden = true; return viewAuth(); }
@@ -248,16 +313,29 @@
 
   // ---------- home ----------
   async function viewHome() {
+    const gym = myGym();
+    const here = machinesHere();
+    const bells = state.machines.filter(isDumbbell);
     app.innerHTML = `
       <h1>Hi ${esc(state.me.display_name)} 👋</h1>
+      ${state.gymsReady ? `<label for="gym">Gym I'm at</label>${gymSelect("gym")}` : ""}
+      ${needGym() ? `<div class="card"><p><b>Choose your GoodLife location above.</b> Sticker numbers are different at every club, so the app needs to know which one you're at.</p></div>` : `
       <a class="btn btn-scan" href="#/scan">📷 Scan a machine</a>
       <form id="numf" class="row" style="margin-top:10px">
         <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="or type sticker number, e.g. 071" aria-label="Sticker number">
         <button class="secondary" style="flex:0 0 auto;width:auto;margin:0">Go</button>
       </form>
-      <a class="btn secondary" href="#/free">🏋️ Dumbbells (free weights)</a>
+      ${here.length || bells.length ? `<label for="pick">Or pick from the list</label>
+      <select id="pick"><option value="">Choose a machine or exercise…</option>
+        ${here.length ? `<optgroup label="Machines${gym ? ` at ${esc(gym.name)}` : ""}">${here.map((m) => `<option value="${m.id}">${esc(machineLabel(m))}</option>`).join("")}</optgroup>` : ""}
+        ${bells.length ? `<optgroup label="Dumbbells">${bells.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}</optgroup>` : ""}
+      </select>` : ""}
+      <a class="btn secondary" href="#/free">🏋️ Dumbbells (free weights)</a>`}
       <div id="mine"><p class="muted center pad">Loading…</p></div>`;
+    if (state.gymsReady) wireGymSelect("gym", () => route());
+    if (needGym()) { $("#mine").innerHTML = ""; return; }
     $("#numf").onsubmit = (ev) => { ev.preventDefault(); const n = $("#num").value.trim(); if (n) go(`#/find?num=${encodeURIComponent(n)}`); };
+    const pick = $("#pick"); if (pick) pick.onchange = () => { if (pick.value) go(`#/m/${pick.value}`); };
 
     const all = sessions(await fetchEntries());
     const mine = all.filter((e) => e.user_id === state.user.id);
@@ -265,18 +343,18 @@
     for (const e of mine) { if (!myMachines.has(e.machine_id)) myMachines.set(e.machine_id, []); myMachines.get(e.machine_id).push(e); }
     const myRows = [...myMachines.entries()]
       .map(([id, list]) => ({ m: machineById(id), p: progressOf(list) }))
-      .filter((r) => r.m)
+      .filter((r) => r.m && atMyGym(r.m))
       .sort((a, b) => b.p.last.performed_on.localeCompare(a.p.last.performed_on));
-    const others = state.machines.filter((m) => !myMachines.has(m.id) && !isDumbbell(m));
+    const others = here.filter((m) => !myMachines.has(m.id));
     const recent = all.slice(-12).reverse();
 
     $("#mine").innerHTML = `
-      <h2>Your machines</h2>
+      <h2>Your machines${gym ? ` at ${esc(gym.name)}` : ""}</h2>
       ${myRows.length ? `<div class="card" style="padding:4px 14px"><ul class="list">${myRows.map((r) => `
         <li><a href="#/m/${r.m.id}"><span class="withthumb">${thumb(r.m)}<span><div>${esc(r.m.name)}</div><div class="sub">${fmtW(r.m, r.p.last.weight_lbs)} × ${r.p.last.reps} · ${relDay(r.p.last.performed_on)}</div></span></span>
         <span class="chev">${trendBadge(r.p.change)}</span></a></li>`).join("")}</ul></div>`
-        : `<div class="card"><p>No workouts yet. At the gym, tap <b>Scan a machine</b> and point your camera at the red GoodLife sticker.</p></div>`}
-      ${others.length ? `<h2>Other machines the group uses</h2><div class="card" style="padding:4px 14px"><ul class="list">${others.map((m) => `
+        : `<div class="card"><p>No workouts here yet. Tap <b>Scan a machine</b> and point your camera at the red GoodLife sticker.</p></div>`}
+      ${others.length ? `<h2>Other machines the group uses here</h2><div class="card" style="padding:4px 14px"><ul class="list">${others.map((m) => `
         <li><a href="#/m/${m.id}"><span class="withthumb">${thumb(m)}<span>${esc(m.name)}</span></span><span class="sub chev">${m.number ? "#" + esc(m.number) : ""}</span></a></li>`).join("")}</ul></div>` : ""}
       ${recent.length ? `<h2>Latest from the group</h2><div class="card" style="padding:4px 14px"><ul class="list">${recent.map((e) => `
         <li><a href="#/m/${e.machine_id}"><span><div><span class="swatch" style="background:${personColor(e.user_id)}"></span>${esc(personName(e.user_id))} · ${esc((machineById(e.machine_id) || {}).name || "")}</div>
@@ -287,6 +365,7 @@
   function isHoistCode(text) { return /goo\.gl\/yB09d|hoistfitness/i.test(text); }
 
   async function viewScan() {
+    if (needGym()) { toast("Choose your gym first"); return go("#/"); }
     app.innerHTML = `
       <h1>Scan a machine</h1>
       <p class="muted">Point the camera at the <b>red GoodLife sticker</b> (the one with the 3-digit number).</p>
@@ -345,7 +424,8 @@
 
   async function handleScan(text) {
     await loadShared();
-    const m = state.machines.find((x) => x.qr_code === text);
+    if (needGym()) { toast("Choose your gym first"); return go("#/"); }
+    const m = machinesHere().find((x) => x.qr_code === text);
     if (m) return go(`#/m/${m.id}`);
     go(`#/new?qr=${encodeURIComponent(text)}`);
   }
@@ -354,7 +434,8 @@
     const n = String(num || "").replace(/\D/g, "");
     if (!n) return go("#/");
     await loadShared();
-    const m = state.machines.find((x) => x.number === n || (x.number && Number(x.number) === Number(n)));
+    if (needGym()) { toast("Choose your gym first"); return go("#/"); }
+    const m = machinesHere().find((x) => x.number === n || (x.number && Number(x.number) === Number(n)));
     if (m) return go(`#/m/${m.id}`);
     go(`#/new?num=${encodeURIComponent(n)}`);
   }
@@ -366,32 +447,33 @@
   function viewNewMachine(qr, num) {
     app.innerHTML = `
       <h1>New machine</h1>
-      <p class="muted">Nobody in the group has used this one yet. Name it once and everyone will get it automatically next time.</p>
+      <p class="muted">Nobody in the group has used this one${myGym() ? ` at <b>${esc(myGym().name)}</b>` : ""} yet. Name it once and everyone will get it automatically next time.</p>
       <form id="f" class="card">
         <label for="num">Number on the red GoodLife sticker</label>
         <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="e.g. 071" value="${esc(num || "")}">
         <label for="name">Machine name</label>
-        <input id="name" list="names" maxlength="60" placeholder="e.g. Shoulder Press" autocomplete="off">
-        <datalist id="names">${COMMON.map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+        ${namePicker("name", COMMON, "e.g. Hoist ROC-IT Shoulder Press")}
         <label>Photo of the machine <span class="small">(handy if you can't find its name)</span></label>
         ${photoPicker()}
         ${qr ? `<p class="small muted" style="margin-top:10px">✓ Sticker scanned</p>` : ""}
         <p class="err" id="err"></p>
         <button id="save">Save machine</button>
       </form>`;
-    $(num ? "#name" : "#num").focus();
+    if (!num) $("#num").focus();
+    const nameOf = wireNamePicker("name");
     const photo = wirePhotoPicker();
     $("#f").onsubmit = async (ev) => {
       ev.preventDefault();
       const number = $("#num").value.replace(/\D/g, "") || null;
-      let name = $("#name").value.trim();
-      if (!name && !photo.file()) { $("#err").textContent = "Type a name, or take a photo of the machine if you don't know its name."; return; }
+      let name = nameOf();
+      if (!name && !photo.file()) { $("#err").textContent = "Pick a name, or take a photo of the machine if you don't know its name."; return; }
+      blurInput();
       if (!name) name = number ? `Machine #${number}` : "Unnamed machine";
       const btn = $("#save"); btn.disabled = true; btn.textContent = photo.file() ? "Uploading photo…" : "Saving…";
       try {
         await loadShared();
         // Someone may already have added this machine by typing its number.
-        const existing = number && state.machines.find((x) => x.number === number);
+        const existing = number && machinesHere().find((x) => x.number === number);
         if (existing) {
           if (qr && !existing.qr_code) await sb.from("machines").update({ qr_code: qr }).eq("id", existing.id);
           if (photo.file() && !existing.photo_path) await sb.from("machines").update({ photo_path: await uploadPhoto(photo.file()) }).eq("id", existing.id);
@@ -400,7 +482,7 @@
           return go(`#/m/${existing.id}`);
         }
         const photo_path = photo.file() ? await uploadPhoto(photo.file()) : null;
-        const { data, error } = await sb.from("machines").insert({ name, number, qr_code: qr || null, photo_path, created_by: state.user.id }).select().single();
+        const { data, error } = await sb.from("machines").insert({ name, number, qr_code: qr || null, photo_path, created_by: state.user.id, ...(state.gymsReady && myGym() ? { gym_id: myGym().id } : {}) }).select().single();
         if (error) throw error;
         await loadShared();
         go(`#/m/${data.id}`);
@@ -434,23 +516,26 @@
 
   function viewFree() {
     const list = state.machines.filter(isDumbbell);
+    const fresh = DUMBBELL_COMMON.filter((n) => !list.some((m) => m.name.toLowerCase() === n.toLowerCase()));
     app.innerHTML = `
       <h1>Dumbbells</h1>
-      <p class="muted">Free-weight exercises don't have a sticker. Pick one, or add a new one for the group.</p>
-      ${list.length ? `<div class="card" style="padding:4px 14px"><ul class="list">${list.map((m) => `
-        <li><a href="#/m/${m.id}"><span class="withthumb">${thumb(m)}<span>${esc(m.name)}</span></span><span class="chev"></span></a></li>`).join("")}</ul></div>` : ""}
+      <p class="muted">Free-weight exercises don't have a sticker, and they're the same at every gym.</p>
+      ${list.length ? `<div class="card"><label for="pick" style="margin-top:0">Pick an exercise</label>
+        <select id="pick"><option value="">Choose…</option>${list.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}</select></div>` : ""}
       <form id="f" class="card">
         <h2 style="margin-top:0">Add a dumbbell exercise</h2>
-        <label for="name">Exercise name</label>
-        <input id="name" list="dnames" required maxlength="60" placeholder="e.g. Dumbbell Curl" autocomplete="off">
-        <datalist id="dnames">${DUMBBELL_COMMON.filter((n) => !list.some((m) => m.name.toLowerCase() === n.toLowerCase())).map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+        <label for="name-sel">Exercise</label>
+        ${namePicker("name", fresh, "e.g. Zottman Curl")}
         <p class="small muted">You'll log the weight of <b>one</b> dumbbell (the number printed on it).</p>
         <p class="err" id="err"></p>
         <button>Add exercise</button>
       </form>`;
+    const pick = $("#pick"); if (pick) pick.onchange = () => { if (pick.value) go(`#/m/${pick.value}`); };
+    const nameOf = wireNamePicker("name");
     $("#f").onsubmit = async (ev) => {
       ev.preventDefault();
-      const name = $("#name").value.trim(); if (!name) return;
+      const name = nameOf(); if (!name) { $("#err").textContent = "Choose an exercise, or pick Other and type one."; return; }
+      blurInput();
       const btn = $("#f button"); btn.disabled = true;
       try {
         await loadShared();
@@ -469,43 +554,34 @@
     let m = machineById(id);
     if (!m) { await loadShared(); m = machineById(id); }
     if (!m) { app.innerHTML = `<div class="card"><p>That machine wasn't found.</p><a class="btn secondary" href="#/">Back home</a></div>`; return; }
+    const gym = !isDumbbell(m) && m.gym_id ? gymById(m.gym_id) : null;
 
-    const raw = await fetchEntries((q) => q.eq("machine_id", id));
-    const all = sessions(raw);
-    const mine = all.filter((e) => e.user_id === state.user.id);
-    const myRaw = raw.filter((e) => e.user_id === state.user.id);
-    const last = myRaw[myRaw.length - 1];
-    const p = progressOf(mine);
-
+    // The page is built once. Saving a set only refreshes the progress, chart and history
+    // below the form, so the form stays where it is, ready for the next set.
     app.innerHTML = `
       <div class="spread"><h1 id="title">${esc(m.name)}</h1>${m.number ? `<span class="pill">#${esc(m.number)}</span>` : isDumbbell(m) ? `<span class="pill">🏋️ dumbbells</span>` : ""}</div>
+      ${gym ? `<p class="small muted" style="margin:0">at ${esc(gym.name)}</p>` : ""}
       ${m.photo_path ? `<img class="machine-photo" src="${esc(photoUrl(m))}" alt="Photo of ${esc(m.name)}">` : ""}
-      <p><button class="link" id="rename">Rename</button>${isDumbbell(m) ? "" : ` · <label class="link" for="ph">${m.photo_path ? "Change photo" : "📷 Add photo"}</label><input id="ph" type="file" accept="image/*" capture="environment" hidden>`}${m.qr_code || isDumbbell(m) ? "" : ` · <a class="link" href="#/scan" style="color:var(--accent);text-decoration:none">Link sticker QR</a>`}</p>
+      <p><button class="link" id="rename">Rename</button>${isDumbbell(m) ? "" : ` · <label class="link" for="ph">${m.photo_path ? "Change photo" : "📷 Add photo"}</label><input id="ph" type="file" accept="image/*" capture="environment" hidden>`}${m.qr_code || isDumbbell(m) || !atMyGym(m) ? "" : ` · <a class="link" href="#/scan" style="color:var(--accent);text-decoration:none">Link sticker QR</a>`}</p>
 
       <form id="log" class="card">
-        <div class="spread"><h2 style="margin:0">Log today</h2><span class="small muted">${last ? `Last time: ${fmtW(m, last.weight_lbs)} × ${last.reps}, ${last.sets} sets` : ""}</span></div>
+        <div class="spread"><h2 style="margin:0">Log today</h2><span class="small muted" id="lastline"></span></div>
         <label for="w">${isDumbbell(m) ? "Weight of <b>one</b> dumbbell (lb)" : "Weight (lb)"}</label>
         <div class="row">
           <button type="button" class="secondary" data-step="-5" style="flex:0 0 56px;margin:0">−5</button>
-          <input id="w" class="big" inputmode="decimal" required value="${last ? Number(last.weight_lbs) : ""}" placeholder="0">
+          <input id="w" class="big" inputmode="decimal" required placeholder="0">
           <button type="button" class="secondary" data-step="5" style="flex:0 0 56px;margin:0">+5</button>
         </div>
         <div class="row">
-          <div><label for="s">Sets</label><input id="s" class="big" inputmode="numeric" required value="${last ? last.sets : 3}"></div>
-          <div><label for="r">Reps</label><input id="r" class="big" inputmode="numeric" required value="${last ? last.reps : 10}"></div>
+          <div><label for="s">Sets</label><select id="s" class="big">${numOpts(1, 10, 3)}</select></div>
+          <div><label for="r">Reps</label><select id="r" class="big">${numOpts(1, 30, 10)}</select></div>
         </div>
         <label for="d">Date</label><input id="d" type="date" value="${todayStr()}" max="${todayStr()}">
         <p class="err" id="err"></p>
         <button id="save">Save</button>
+        <p class="saved" id="done" hidden></p>
       </form>
-
-      ${p ? `<div class="card"><h2 style="margin-top:0">Your progress</h2>${progressTiles(p, m)}${verdict(p)}</div>` : ""}
-
-      <div class="card"><h2 style="margin-top:0">Weight over time</h2>
-        <p class="small muted">Heaviest weight each visit${isDumbbell(m) ? " (one dumbbell)" : ""}. Tap a point for details.</p>
-        <div id="chart"></div></div>
-
-      <div class="card" style="padding:4px 14px 10px"><h2>History</h2><ul class="list" id="hist"></ul></div>`;
+      <div id="data"><p class="muted center pad">Loading…</p></div>`;
 
     $("#rename").onclick = async () => {
       const name = window.prompt("Machine name", m.name);
@@ -525,25 +601,61 @@
         toast("Photo saved ✓"); await loadShared(); route();
       } catch (e) { fail(e, "photo"); }
     };
+    let touched = false; // don't overwrite numbers the user already changed
+    app.querySelectorAll("#log input, #log select").forEach((el) => el.addEventListener("input", () => { touched = true; }));
     app.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => {
+      touched = true;
       const w = $("#w"); const v = Math.max(0, (parseFloat(w.value) || 0) + Number(b.dataset.step)); w.value = v;
     });
+
+    let best = null;
+    const refresh = async () => {
+      const raw = await fetchEntries((q) => q.eq("machine_id", id));
+      const all = sessions(raw);
+      const mine = all.filter((e) => e.user_id === state.user.id);
+      const myRaw = raw.filter((e) => e.user_id === state.user.id);
+      const last = myRaw[myRaw.length - 1];
+      const p = progressOf(mine);
+      best = p ? p.best : null;
+      $("#lastline").textContent = last ? `Last time: ${fmtW(m, last.weight_lbs)} × ${last.reps}, ${last.sets} sets` : "";
+      if (last && !touched) {
+        $("#w").value = Number(last.weight_lbs);
+        $("#s").innerHTML = numOpts(1, 10, last.sets);
+        $("#r").innerHTML = numOpts(1, 30, last.reps);
+      }
+      $("#data").innerHTML = `
+        ${p ? `<div class="card"><h2 style="margin-top:0">Your progress</h2>${progressTiles(p, m)}${verdict(p)}</div>` : ""}
+        <div class="card"><h2 style="margin-top:0">Weight over time</h2>
+          <p class="small muted">Heaviest weight each visit${isDumbbell(m) ? " (one dumbbell)" : ""}. Tap a point for details.</p>
+          <div id="chart"></div></div>
+        <div class="card" style="padding:4px 14px 10px"><h2>History</h2><ul class="list" id="hist"></ul></div>`;
+      renderChart($("#chart"), all);
+      renderHistory($("#hist"), [...raw].reverse(), m, refresh);
+    };
+
     $("#log").onsubmit = async (ev) => {
       ev.preventDefault();
       const weight = parseFloat($("#w").value), sets = parseInt($("#s").value, 10), reps = parseInt($("#r").value, 10);
-      const err = $("#err");
-      if (!(weight >= 0) || !(sets >= 1 && sets <= 20) || !(reps >= 1 && reps <= 100)) { err.textContent = "Check the numbers: weight, sets (1–20) and reps (1–100)."; return; }
+      const err = $("#err"); err.textContent = "";
+      if (!(weight >= 0 && weight <= 2000) || !(sets >= 1 && sets <= 20) || !(reps >= 1 && reps <= 100)) { err.textContent = "Check the weight: type a number of pounds."; return; }
+      blurInput();
       const btn = $("#save"); btn.disabled = true;
       const row = { user_id: state.user.id, machine_id: m.id, weight_lbs: weight, sets, reps, performed_on: $("#d").value || todayStr() };
       const { error } = await sb.from("entries").insert(row);
-      if (error) { btn.disabled = false; return fail(error, "save"); }
-      const wasBest = p && strength(row) > strength(p.best);
-      toast(wasBest ? "Saved. New personal best! 💪" : "Saved ✓");
-      route();
+      btn.disabled = false;
+      if (error) return fail(error, "save");
+      const wasBest = best && strength(row) > strength(best);
+      const done = $("#done");
+      done.innerHTML = `✓ Saved ${fmtW(m, weight)} × ${reps} reps, ${sets} sets${wasBest ? ". <b>New personal best! 💪</b>" : "."}`;
+      done.hidden = false;
+      btn.textContent = "Save another";
+      touched = true; // keep the numbers just logged, ready for the next set
+      $("#log").scrollIntoView({ block: "start", behavior: "smooth" });
+      try { await refresh(); } catch (e) { fail(e, "refresh"); }
     };
 
-    renderChart($("#chart"), all);
-    renderHistory($("#hist"), [...raw].reverse(), m);
+    window.scrollTo(0, 0);
+    await refresh();
   }
 
   function progressTiles(p, m) {
@@ -563,7 +675,7 @@
     return `<p style="margin-top:12px">${line}${vsLast}</p><p class="small muted">"Strength" combines weight and reps, so 100 lb × 12 counts as stronger than 100 lb × 8.</p>`;
   }
 
-  function renderHistory(ul, rows, m) {
+  function renderHistory(ul, rows, m, refresh) {
     const show = (n) => {
       ul.innerHTML = rows.slice(0, n).map((e) => `
         <li data-row="${e.id}"><div class="item"><span><div><span class="swatch" style="background:${personColor(e.user_id)}"></span>${esc(personName(e.user_id))}</div>
@@ -576,22 +688,22 @@
         if (!window.confirm("Delete this entry?")) return;
         const { error } = await sb.from("entries").delete().eq("id", b.dataset.del);
         if (error) return fail(error, "delete");
-        toast("Deleted"); route();
+        toast("Deleted"); refresh();
       });
-      ul.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => editEntry(b.closest("li"), rows.find((e) => e.id === b.dataset.edit), m));
+      ul.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => editEntry(b.closest("li"), rows.find((e) => e.id === b.dataset.edit), m, refresh));
     };
     show(10);
   }
 
   // Swap one history row for a small form to fix a typo in weight, sets, reps or date.
-  function editEntry(li, e, m) {
+  function editEntry(li, e, m, refresh) {
     if (!li || !e) return;
     li.innerHTML = `<form class="edit-form">
       <label for="ew">${isDumbbell(m) ? "Weight of one dumbbell (lb)" : "Weight (lb)"}</label>
       <input id="ew" class="big" inputmode="decimal" required value="${Number(e.weight_lbs)}">
       <div class="row">
-        <div><label for="es">Sets</label><input id="es" class="big" inputmode="numeric" required value="${e.sets}"></div>
-        <div><label for="er">Reps</label><input id="er" class="big" inputmode="numeric" required value="${e.reps}"></div>
+        <div><label for="es">Sets</label><select id="es" class="big">${numOpts(1, 10, e.sets)}</select></div>
+        <div><label for="er">Reps</label><select id="er" class="big">${numOpts(1, 30, e.reps)}</select></div>
       </div>
       <label for="ed">Date</label><input id="ed" type="date" value="${e.performed_on}" max="${todayStr()}">
       <p class="err" id="eerr"></p>
@@ -599,15 +711,15 @@
     </form>`;
     const f = li.querySelector("form"), q = (s) => li.querySelector(s);
     q("#ew").focus();
-    q("#ecancel").onclick = () => route();
+    q("#ecancel").onclick = () => refresh();
     f.onsubmit = async (ev) => {
       ev.preventDefault();
       const weight = parseFloat(q("#ew").value), sets = parseInt(q("#es").value, 10), reps = parseInt(q("#er").value, 10);
       if (!(weight >= 0 && weight <= 2000) || !(sets >= 1 && sets <= 20) || !(reps >= 1 && reps <= 100)) { q("#eerr").textContent = "Check the numbers: weight, sets (1–20) and reps (1–100)."; return; }
-      q("#esave").disabled = true;
+      blurInput(); q("#esave").disabled = true;
       const { error } = await sb.from("entries").update({ weight_lbs: weight, sets, reps, performed_on: q("#ed").value || e.performed_on }).eq("id", e.id);
       if (error) { q("#esave").disabled = false; return fail(error, "edit"); }
-      toast("Updated ✓"); route();
+      toast("Updated ✓"); refresh();
     };
   }
 
@@ -968,6 +1080,9 @@
       <h1>Me</h1>
       <form id="f" class="card"><label for="name">Name friends see</label><input id="name" maxlength="40" required value="${esc(state.me.display_name)}">
         <button>Save name</button></form>
+      ${state.gymsReady ? `<div class="card"><label for="gym" style="margin-top:0">Gym I'm at</label>${gymSelect("gym")}
+        ${myGym() ? `<p><button class="link" id="rengym">Rename this gym</button></p>` : ""}
+        <p class="small muted">Sticker numbers differ at each GoodLife club, so machines are kept per gym. Your progress and stats count every gym.</p></div>` : ""}
       ${standalone ? "" : `<div class="card"><h2 style="margin-top:0">Put the app on your home screen</h2>
         <ol style="padding-left:20px;margin:0"><li>Open this page in <b>Safari</b>.</li><li>Tap the <b>Share</b> button (square with an arrow).</li>
         <li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li></ol></div>`}
@@ -979,6 +1094,15 @@
       await loadShared(); toast("Saved ✓");
     };
     $("#out").onclick = async () => { await sb.auth.signOut(); };
+    if (state.gymsReady) wireGymSelect("gym", () => route());
+    const rg = $("#rengym");
+    if (rg) rg.onclick = async () => {
+      const g = myGym(); const name = (window.prompt("Name of this GoodLife location", g.name) || "").trim().slice(0, 80);
+      if (!name || name === g.name) return;
+      const { error } = await sb.from("gyms").update({ name }).eq("id", g.id);
+      if (error) return fail(error, "rename gym");
+      await loadShared(); toast("Gym renamed ✓"); route();
+    };
   }
 
   // ---------- start ----------
