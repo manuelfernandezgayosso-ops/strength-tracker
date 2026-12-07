@@ -127,7 +127,9 @@
   const photoUrl = (m) => (m && m.photo_path ? sb.storage.from(PHOTO_BUCKET).getPublicUrl(m.photo_path).data.publicUrl : "");
   // Small picture shown next to a machine in lists: its photo, or a dumbbell icon.
   const thumb = (m) => m && m.photo_path ? `<img class="thumb" src="${esc(photoUrl(m))}" alt="" loading="lazy">`
-    : isDumbbell(m) ? `<span class="thumb icon" aria-hidden="true">🏋️</span>` : "";
+    : isDumbbell(m) ? `<span class="thumb icon" aria-hidden="true">${DB_ICON}</span>`
+    : `<span class="thumb sticker" aria-hidden="true">${m.number ? esc(m.number) : "?"}</span>`;
+  const DB_ICON = `<svg viewBox="0 0 24 24"><path d="M6.5 6.5v11M3.5 9v6M17.5 6.5v11M20.5 9v6M6.5 12h11"/></svg>`;
   const PHOTO_BUCKET = "machine-photos";
 
   // Shrink a camera photo (often 4+ MB) to a small JPEG before uploading, then store it.
@@ -317,20 +319,25 @@
     const here = machinesHere();
     const bells = state.machines.filter(isDumbbell);
     app.innerHTML = `
-      <h1>Hi ${esc(state.me.display_name)} 👋</h1>
-      ${state.gymsReady ? `<label for="gym">Gym I'm at</label>${gymSelect("gym")}` : ""}
+      <div class="hello"><h1>Hi ${esc(state.me.display_name)}</h1>
+      ${state.gymsReady ? `<label for="gym" class="gym-pick"><span class="sr">Gym I'm at</span>${gymSelect("gym")}</label>` : ""}</div>
       ${needGym() ? `<div class="card"><p><b>Choose your GoodLife location above.</b> Sticker numbers are different at every club, so the app needs to know which one you're at.</p></div>` : `
-      <a class="btn btn-scan" href="#/scan">📷 Scan a machine</a>
-      <form id="numf" class="row" style="margin-top:10px">
-        <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="or type sticker number, e.g. 071" aria-label="Sticker number">
-        <button class="secondary" style="flex:0 0 auto;width:auto;margin:0">Go</button>
+      <a class="scan-hero" href="#/scan">
+        <span class="sticker big" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4M4 12h16"/></svg></span>
+        <span><b>Scan a machine</b><span>Aim at the red GoodLife sticker</span></span>
+      </a>
+      <div class="alt-find">
+      <form id="numf" class="numrow">
+        <label for="num">Sticker number</label>
+        <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="071">
+        <button class="secondary">Go</button>
       </form>
-      ${here.length || bells.length ? `<label for="pick">Or pick from the list</label>
-      <select id="pick"><option value="">Choose a machine or exercise…</option>
+      ${here.length || bells.length ? `<label for="pick" class="sr">Pick from the list</label>
+      <select id="pick"><option value="">Or pick a machine from the list…</option>
         ${here.length ? `<optgroup label="Machines${gym ? ` at ${esc(gym.name)}` : ""}">${here.map((m) => `<option value="${m.id}">${esc(machineLabel(m))}</option>`).join("")}</optgroup>` : ""}
         ${bells.length ? `<optgroup label="Dumbbells">${bells.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}</optgroup>` : ""}
       </select>` : ""}
-      <a class="btn secondary" href="#/free">🏋️ Dumbbells (free weights)</a>`}
+      <a class="btn secondary" href="#/free"><span class="ico" aria-hidden="true">${DB_ICON}</span>Dumbbells (free weights)</a></div>`}
       <div id="mine"><p class="muted center pad">Loading…</p></div>`;
     if (state.gymsReady) wireGymSelect("gym", () => route());
     if (needGym()) { $("#mine").innerHTML = ""; return; }
@@ -349,7 +356,7 @@
     const recent = all.slice(-12).reverse();
 
     $("#mine").innerHTML = `
-      <h2>Your machines${gym ? ` at ${esc(gym.name)}` : ""}</h2>
+      <h2>Your machines</h2>
       ${myRows.length ? `<div class="card" style="padding:4px 14px"><ul class="list">${myRows.map((r) => `
         <li><a href="#/m/${r.m.id}"><span class="withthumb">${thumb(r.m)}<span><div>${esc(r.m.name)}</div><div class="sub">${fmtW(r.m, r.p.last.weight_lbs)} × ${r.p.last.reps} · ${relDay(r.p.last.performed_on)}</div></span></span>
         <span class="chev">${trendBadge(r.p.change)}</span></a></li>`).join("")}</ul></div>`
@@ -559,18 +566,18 @@
     // The page is built once. Saving a set only refreshes the progress, chart and history
     // below the form, so the form stays where it is, ready for the next set.
     app.innerHTML = `
-      <div class="spread"><h1 id="title">${esc(m.name)}</h1>${m.number ? `<span class="pill">#${esc(m.number)}</span>` : isDumbbell(m) ? `<span class="pill">🏋️ dumbbells</span>` : ""}</div>
-      ${gym ? `<p class="small muted" style="margin:0">at ${esc(gym.name)}</p>` : ""}
+      <div class="mhead">${isDumbbell(m) ? `<span class="sticker big db" aria-label="Dumbbells">${DB_ICON}</span>` : `<span class="sticker big" aria-label="Sticker number">${m.number ? esc(m.number) : "?"}</span>`}
+        <div><h1 id="title">${esc(m.name)}</h1>${gym ? `<p class="small muted">${esc(gym.name)}</p>` : isDumbbell(m) ? `<p class="small muted">Dumbbells, any gym</p>` : ""}</div></div>
       ${m.photo_path ? `<img class="machine-photo" src="${esc(photoUrl(m))}" alt="Photo of ${esc(m.name)}">` : ""}
-      <p><button class="link" id="rename">Rename</button>${isDumbbell(m) ? "" : ` · <label class="link" for="ph">${m.photo_path ? "Change photo" : "📷 Add photo"}</label><input id="ph" type="file" accept="image/*" capture="environment" hidden>`}${m.qr_code || isDumbbell(m) || !atMyGym(m) ? "" : ` · <a class="link" href="#/scan" style="color:var(--accent);text-decoration:none">Link sticker QR</a>`}</p>
+      <p class="chips"><button class="chip" id="rename">Rename</button>${isDumbbell(m) ? "" : `<label class="chip" for="ph">${m.photo_path ? "Change photo" : "Add photo"}</label><input id="ph" type="file" accept="image/*" capture="environment" hidden>`}${m.qr_code || isDumbbell(m) || !atMyGym(m) ? "" : `<a class="chip" href="#/scan">Link sticker QR</a>`}</p>
 
       <form id="log" class="card">
-        <div class="spread"><h2 style="margin:0">Log today</h2><span class="small muted" id="lastline"></span></div>
+        <div class="spread"><h2 style="margin:0">Log today</h2></div><p class="small muted lastline" id="lastline"></p>
         <label for="w">${isDumbbell(m) ? "Weight of <b>one</b> dumbbell (lb)" : "Weight (lb)"}</label>
-        <div class="row">
-          <button type="button" class="secondary" data-step="-5" style="flex:0 0 56px;margin:0">−5</button>
+        <div class="row weightrow">
+          <button type="button" class="step" data-step="-5" aria-label="Minus 5 pounds">−5</button>
           <input id="w" class="big" inputmode="decimal" required placeholder="0">
-          <button type="button" class="secondary" data-step="5" style="flex:0 0 56px;margin:0">+5</button>
+          <button type="button" class="step" data-step="5" aria-label="Plus 5 pounds">+5</button>
         </div>
         <div class="row">
           <div><label for="s">Sets</label><select id="s" class="big">${numOpts(1, 10, 3)}</select></div>
